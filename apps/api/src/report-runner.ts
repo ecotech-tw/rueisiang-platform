@@ -127,6 +127,9 @@ const STEP_LABELS: Record<string, string> = {
 
 const PROBE_ERROR_STAGE_LABELS: Record<string, string> = {
   classify_initial_page: "判斷登入頁",
+  wait_for_login_page_stability: "等待登入頁穩定",
+  dismiss_overlays: "關閉遮罩",
+  recheck_login_form: "重新確認登入頁",
   verify_login_fields: "檢查登入欄位",
   fill_username: "填入帳號",
   fill_password: "填入密碼",

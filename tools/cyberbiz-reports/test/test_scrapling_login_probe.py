@@ -36,8 +36,10 @@ class Locator:
         if self.page.timeout_on_fill == self.selector:
             raise TimeoutError("private page detail and password=secret")
 
-    def click(self):
-        return None
+    def click(self, **_options):
+        self.page.click_calls.append(self.selector)
+        if self.selector == "login-button":
+            self.page.visible.add(probe.TWO_FACTOR_SELECTOR)
 
 
 class Page:
@@ -48,6 +50,7 @@ class Page:
         self.has_response = has_response
         self.store_labels = list(store_labels)
         self.timeout_on_fill = timeout_on_fill
+        self.click_calls = []
 
     def locator(self, selector):
         return Locator(self, selector)
@@ -57,6 +60,9 @@ class Page:
 
     def title(self):
         return self.title_text
+
+    def wait_for_timeout(self, _milliseconds):
+        return None
 
 
 class ScraplingLoginProbeTests(unittest.TestCase):
@@ -80,6 +86,16 @@ class ScraplingLoginProbeTests(unittest.TestCase):
     def test_store_link_is_only_reported_when_the_requested_test_store_is_visible(self):
         page = Page(visible=[probe.POS_LINK_SELECTOR], store_labels=[probe.TEST_STORE_NAME])
         self.assertEqual(probe.classify_page(page, probe.TEST_STORE_NAME), "target_store_visible")
+
+    def test_page_action_closes_known_overlay_before_clicking_login(self):
+        close_selector = probe.OVERLAY_CLOSE_SELECTORS[0]
+        page = Page(visible=(*probe.LOGIN_FIELDS, close_selector))
+        result = {"outcome": "not_started"}
+
+        probe.run_login_page_action(page, probe.TEST_STORE_NAME, "private-user", "private-password", result)
+
+        self.assertEqual(result["outcome"], "two_factor_required")
+        self.assertEqual(page.click_calls, [close_selector, "login-button"])
 
     def test_page_action_error_exposes_only_safe_stage_and_exception_class(self):
         page = Page(visible=probe.LOGIN_FIELDS, timeout_on_fill=probe.LOGIN_FIELDS[0])

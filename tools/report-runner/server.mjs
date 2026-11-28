@@ -18,6 +18,9 @@ const MAX_CHILD_STDOUT_ERROR_CHARS = 2_000;
 const MAX_PROBE_STDERR_CHARS = 2_000;
 const CYBERBIZ_PROBE_ERROR_STAGES = new Set([
   "classify_initial_page",
+  "wait_for_login_page_stability",
+  "dismiss_overlays",
+  "recheck_login_form",
   "verify_login_fields",
   "fill_username",
   "fill_password",

@@ -25,6 +25,15 @@ RESPONSE_SELECTOR = 'input[name="cf-turnstile-response"], textarea[name="cf-turn
 LOGIN_FIELDS = ("#login-input", "#password")
 TWO_FACTOR_SELECTOR = "#otp_attempt, input[autocomplete='one-time-code'], input[name*='otp']"
 POS_LINK_SELECTOR = 'a[href^="/admin/pos_shops/"]'
+NOTIFICATION_FRAME_SELECTOR = 'iframe[src*="/admin/shop_notifications/"]'
+OVERLAY_CLOSE_SELECTORS = (
+    '[role="dialog"] button[aria-label*="close" i]',
+    '[role="dialog"] button[aria-label*="關閉"]',
+    ".modal.show button.close, .modal.in button.close",
+    "button[data-dismiss='modal'], button[data-bs-dismiss='modal']",
+    ".modal.show .modal-header button, .modal.show [class*='close']",
+)
+BLOCKING_OVERLAY_SELECTOR = ".modal.show, .modal.in, [role='dialog']"
 
 
 def is_visible(page, selector: str) -> bool:
@@ -70,6 +79,41 @@ def is_challenge_visible(page) -> bool:
     return bool(CHALLENGE_COPY.search(copy))
 
 
+def dismiss_overlays(page) -> None:
+    try:
+        notification_frames = page.locator(NOTIFICATION_FRAME_SELECTOR)
+        if notification_frames.count():
+            notification_frames.evaluate_all("frames => frames.forEach(frame => frame.remove())")
+            page.wait_for_timeout(100)
+    except Exception:
+        pass
+
+    for selector in OVERLAY_CLOSE_SELECTORS:
+        button = page.locator(selector).first
+        if not is_visible(page, selector):
+            continue
+        try:
+            button.click(timeout=3_000, force=True)
+        except Exception:
+            pass
+        try:
+            page.wait_for_timeout(300)
+        except Exception:
+            pass
+        return
+
+    if not is_visible(page, BLOCKING_OVERLAY_SELECTOR):
+        return
+    try:
+        page.keyboard.press("Escape")
+    except Exception:
+        pass
+    try:
+        page.wait_for_timeout(300)
+    except Exception:
+        pass
+
+
 def classify_page(page, store_name: str) -> str:
     if is_visible(page, TWO_FACTOR_SELECTOR):
         return "two_factor_required"
@@ -103,6 +147,19 @@ def run_login_page_action(page, store_name: str, username: str, password: str, r
     stage = "classify_initial_page"
     try:
         result["challengeResolutionConfirmed"] = has_completed_challenge(page)
+        initial = classify_page(page, store_name)
+        if initial in ("two_factor_required", "target_store_visible", "signed_in"):
+            result["outcome"] = initial
+            return
+        if initial != "login_form":
+            result["outcome"] = "challenge_not_cleared" if initial == "cloudflare_challenge" else initial
+            return
+
+        stage = "wait_for_login_page_stability"
+        page.wait_for_timeout(1_500)
+        stage = "dismiss_overlays"
+        dismiss_overlays(page)
+        stage = "recheck_login_form"
         initial = classify_page(page, store_name)
         if initial in ("two_factor_required", "target_store_visible", "signed_in"):
             result["outcome"] = initial
