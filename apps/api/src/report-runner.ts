@@ -41,6 +41,7 @@ export interface ReportRunnerJob {
     reportMarkdown?: string;
     probeOutcome?: string;
     probeErrorType?: string;
+    probeErrorStage?: string;
     challengeResolutionConfirmed?: boolean;
     probeSummary?: string;
   } | null;
@@ -124,6 +125,15 @@ const STEP_LABELS: Record<string, string> = {
   ingest: "匯入 D1",
 };
 
+const PROBE_ERROR_STAGE_LABELS: Record<string, string> = {
+  classify_initial_page: "判斷登入頁",
+  verify_login_fields: "檢查登入欄位",
+  fill_username: "填入帳號",
+  fill_password: "填入密碼",
+  submit_login: "送出登入",
+  wait_login_outcome: "等待登入結果",
+};
+
 export function containerJobStatus(job: ReportRunnerJob | null, requestId = ""): {
   runs: Array<{ id: number; status: string; conclusion: string | null; title: string; error?: string; reportMarkdown?: string }>;
   steps: Array<{ name: string; status: string; conclusion: string | null }>;
@@ -136,13 +146,21 @@ export function containerJobStatus(job: ReportRunnerJob | null, requestId = ""):
     : { runs: [], steps: [] };
   const terminal = job.status === "succeeded" || job.status === "failed";
   const conclusion = job.status === "succeeded" ? "success" : job.status === "failed" ? "failure" : null;
-  const probeErrorType = typeof job.result?.probeErrorType === "string"
+  const isLoginProbe = typeof job.result?.probeOutcome === "string";
+  const probeErrorType = isLoginProbe && typeof job.result?.probeErrorType === "string"
     && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(job.result.probeErrorType)
     ? job.result.probeErrorType
     : null;
-  const probeErrorSuffix = typeof job.result?.probeOutcome === "string" && probeErrorType
-    ? `（錯誤類別：${probeErrorType}）`
-    : "";
+  const probeErrorStage = isLoginProbe && typeof job.result?.probeErrorStage === "string"
+    ? PROBE_ERROR_STAGE_LABELS[job.result.probeErrorStage] ?? null
+    : null;
+  const diagnosticSuffix = (source: string | undefined) => {
+    const parts = [
+      probeErrorType && !source?.includes(probeErrorType) ? `錯誤類別：${probeErrorType}` : null,
+      probeErrorStage && !source?.includes(probeErrorStage) ? `操作階段：${probeErrorStage}` : null,
+    ].filter((part): part is string => Boolean(part));
+    return parts.length ? `（${parts.join("；")}）` : "";
+  };
   const steps = (job.result?.stores ?? []).flatMap((store) => Object.entries(store.steps ?? {}).map(([key, value]) => ({
     name: `${store.store}・${STEP_LABELS[key] ?? key}`,
     status: value === "skip" ? "skipped" : value === "fail" || value === "partial" || value === "ok" ? "completed" : "in_progress",
@@ -155,11 +173,11 @@ export function containerJobStatus(job: ReportRunnerJob | null, requestId = ""):
       status: terminal ? "completed" : job.status === "queued" ? "queued" : "in_progress",
       conclusion,
       title: job.requestId,
-      ...(typeof job.error === "string" && job.error ? { error: `${job.error}${probeErrorSuffix}` } : {}),
+      ...(typeof job.error === "string" && job.error ? { error: `${job.error}${diagnosticSuffix(job.error)}` } : {}),
       ...(typeof job.result?.reportMarkdown === "string" && job.result.reportMarkdown
         ? { reportMarkdown: job.result.reportMarkdown }
         : typeof job.result?.probeSummary === "string" && job.result.probeSummary
-          ? { reportMarkdown: `${job.result.probeSummary}${probeErrorSuffix}` }
+          ? { reportMarkdown: `${job.result.probeSummary}${diagnosticSuffix(job.result.probeSummary)}` }
           : {}),
     }],
     steps,

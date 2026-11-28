@@ -99,6 +99,37 @@ def solver_test_succeeded(outcome: str, challenge_resolution_confirmed: bool) ->
     return challenge_resolution_confirmed and outcome in ("two_factor_required", "target_store_visible", "signed_in")
 
 
+def run_login_page_action(page, store_name: str, username: str, password: str, result: dict[str, object]) -> None:
+    stage = "classify_initial_page"
+    try:
+        result["challengeResolutionConfirmed"] = has_completed_challenge(page)
+        initial = classify_page(page, store_name)
+        if initial in ("two_factor_required", "target_store_visible", "signed_in"):
+            result["outcome"] = initial
+            return
+        if initial != "login_form":
+            result["outcome"] = "challenge_not_cleared" if initial == "cloudflare_challenge" else initial
+            return
+
+        stage = "verify_login_fields"
+        if page.locator(LOGIN_FIELDS[0]).count() != 1 or page.locator(LOGIN_FIELDS[1]).count() != 1:
+            result["outcome"] = "unexpected_login_form"
+            return
+        stage = "fill_username"
+        page.locator(LOGIN_FIELDS[0]).fill(username)
+        stage = "fill_password"
+        page.locator(LOGIN_FIELDS[1]).fill(password)
+        stage = "submit_login"
+        page.get_by_role("button", name="登入", exact=True).click()
+        stage = "wait_login_outcome"
+        result["outcome"] = wait_for_login_outcome(page, store_name)
+    except Exception as error:
+        # Exception text can contain page details; only retain the class and fixed stage label.
+        result["outcome"] = "automation_error"
+        result["errorType"] = type(error).__name__
+        result["errorStage"] = stage
+
+
 def run_probe() -> tuple[int, dict[str, object]]:
     store_name = os.environ.get("CYBERBIZ_LOGIN_PROBE_STORE", "")
     username = os.environ.get("CYBERBIZ_USERNAME", "")
@@ -118,27 +149,7 @@ def run_probe() -> tuple[int, dict[str, object]]:
     result: dict[str, object] = {"store": store_name, "outcome": "not_started"}
 
     def page_action(page) -> None:
-        try:
-            result["challengeResolutionConfirmed"] = has_completed_challenge(page)
-            initial = classify_page(page, store_name)
-            if initial in ("two_factor_required", "target_store_visible", "signed_in"):
-                result["outcome"] = initial
-                return
-            if initial != "login_form":
-                result["outcome"] = "challenge_not_cleared" if initial == "cloudflare_challenge" else initial
-                return
-
-            if page.locator(LOGIN_FIELDS[0]).count() != 1 or page.locator(LOGIN_FIELDS[1]).count() != 1:
-                result["outcome"] = "unexpected_login_form"
-                return
-            page.locator(LOGIN_FIELDS[0]).fill(username)
-            page.locator(LOGIN_FIELDS[1]).fill(password)
-            page.get_by_role("button", name="登入", exact=True).click()
-            result["outcome"] = wait_for_login_outcome(page, store_name)
-        except Exception as error:
-            # Exception text can contain page details; only retain the class name.
-            result["outcome"] = "automation_error"
-            result["errorType"] = type(error).__name__
+        run_login_page_action(page, store_name, username, password, result)
 
     try:
         from scrapling.fetchers import StealthyFetcher
