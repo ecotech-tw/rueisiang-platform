@@ -15,6 +15,14 @@ const MAX_CYBERBIZ_JOB_RUNTIME_MS = 55 * 60_000;
 const CHILD_TERMINATION_GRACE_MS = 10_000;
 const MAX_CHILD_STDERR_CHARS = 16_000;
 const MAX_CHILD_STDOUT_ERROR_CHARS = 2_000;
+const CYBERBIZ_PROBE_ERROR_STAGES = new Set([
+  "classify_initial_page",
+  "verify_login_fields",
+  "fill_username",
+  "fill_password",
+  "submit_login",
+  "wait_login_outcome",
+]);
 const jobs = new Map();
 
 function send(response, status, value) {
@@ -345,6 +353,9 @@ async function runCyberbizLoginProbe(payload, job) {
       const probeErrorType = typeof probe?.errorType === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(probe.errorType)
         ? probe.errorType
         : null;
+      const probeErrorStage = typeof probe?.errorStage === "string" && CYBERBIZ_PROBE_ERROR_STAGES.has(probe.errorStage)
+        ? probe.errorStage
+        : null;
       const loginReached = ["two_factor_required", "target_store_visible", "signed_in"].includes(outcome);
       const successful = !timedOut && !spawnError && code === 0 && loginReached && challengeResolutionConfirmed;
       const labels = {
@@ -378,6 +389,7 @@ async function runCyberbizLoginProbe(payload, job) {
         challengeResolutionConfirmed,
         probeSummary: summary,
         ...(probeErrorType ? { probeErrorType } : {}),
+        ...(probeErrorStage ? { probeErrorStage } : {}),
       };
       if (successful) {
         job.status = "succeeded";

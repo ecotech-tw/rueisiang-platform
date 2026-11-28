@@ -29,17 +29,31 @@ class Locator:
     def all_text_contents(self):
         return self.page.store_labels
 
+    def count(self):
+        return 1 if self.selector in probe.LOGIN_FIELDS else 0
+
+    def fill(self, _value):
+        if self.page.timeout_on_fill == self.selector:
+            raise TimeoutError("private page detail and password=secret")
+
+    def click(self):
+        return None
+
 
 class Page:
-    def __init__(self, *, visible=(), title="", body="", has_response=False, store_labels=()):
+    def __init__(self, *, visible=(), title="", body="", has_response=False, store_labels=(), timeout_on_fill=None):
         self.visible = set(visible)
         self.title_text = title
         self.body = body
         self.has_response = has_response
         self.store_labels = list(store_labels)
+        self.timeout_on_fill = timeout_on_fill
 
     def locator(self, selector):
         return Locator(self, selector)
+
+    def get_by_role(self, _role, **_options):
+        return Locator(self, "login-button")
 
     def title(self):
         return self.title_text
@@ -66,6 +80,18 @@ class ScraplingLoginProbeTests(unittest.TestCase):
     def test_store_link_is_only_reported_when_the_requested_test_store_is_visible(self):
         page = Page(visible=[probe.POS_LINK_SELECTOR], store_labels=[probe.TEST_STORE_NAME])
         self.assertEqual(probe.classify_page(page, probe.TEST_STORE_NAME), "target_store_visible")
+
+    def test_page_action_error_exposes_only_safe_stage_and_exception_class(self):
+        page = Page(visible=probe.LOGIN_FIELDS, timeout_on_fill=probe.LOGIN_FIELDS[0])
+        result = {"outcome": "not_started"}
+
+        probe.run_login_page_action(page, probe.TEST_STORE_NAME, "private-user", "private-password", result)
+
+        self.assertEqual(result["outcome"], "automation_error")
+        self.assertEqual(result["errorType"], "TimeoutError")
+        self.assertEqual(result["errorStage"], "fill_username")
+        self.assertNotIn("private", str(result))
+        self.assertNotIn("secret", str(result))
 
     def test_reaching_two_factor_without_turnstile_evidence_is_not_solver_success(self):
         self.assertFalse(probe.solver_test_succeeded("two_factor_required", False))

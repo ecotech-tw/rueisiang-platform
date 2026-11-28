@@ -119,19 +119,32 @@ describe("CYBERBIZ report runner routing", () => {
       result: {
         probeOutcome: "automation_error",
         probeErrorType: "TimeoutError",
+        probeErrorStage: "fill_username",
         probeSummary: "登入測試（中和環球）：登入操作發生錯誤。",
       },
     };
     expect(containerJobStatus(job).runs[0]).toMatchObject({
-      error: "登入操作發生錯誤。（錯誤類別：TimeoutError）",
-      reportMarkdown: "登入測試（中和環球）：登入操作發生錯誤。（錯誤類別：TimeoutError）",
+      error: "登入操作發生錯誤。（錯誤類別：TimeoutError；操作階段：填入帳號）",
+      reportMarkdown: "登入測試（中和環球）：登入操作發生錯誤。（錯誤類別：TimeoutError；操作階段：填入帳號）",
     });
 
     const unsafe = containerJobStatus({
       ...job,
-      result: { ...job.result, probeErrorType: "TimeoutError\nsecret=value" },
+      result: { ...job.result, probeErrorType: "TimeoutError\nsecret=value", probeErrorStage: "private_stage" },
     });
     expect(unsafe.runs[0]?.error).toBe(job.error);
+
+    const alreadyLabeled = containerJobStatus({
+      ...job,
+      error: "Scrapling 瀏覽器執行失敗（TimeoutError）",
+      result: {
+        ...job.result,
+        probeOutcome: "fetcher_error",
+        probeErrorStage: undefined,
+        probeSummary: "Scrapling 瀏覽器執行失敗（TimeoutError）",
+      },
+    });
+    expect(alreadyLabeled.runs[0]?.error).toBe("Scrapling 瀏覽器執行失敗（TimeoutError）");
   });
 
   it("reads shared DO status without requiring GitHub configuration", async () => {
