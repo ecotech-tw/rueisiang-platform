@@ -40,6 +40,7 @@ export interface ReportRunnerJob {
     payoutRows?: number;
     reportMarkdown?: string;
     probeOutcome?: string;
+    probeErrorType?: string;
     challengeResolutionConfirmed?: boolean;
     probeSummary?: string;
   } | null;
@@ -135,6 +136,13 @@ export function containerJobStatus(job: ReportRunnerJob | null, requestId = ""):
     : { runs: [], steps: [] };
   const terminal = job.status === "succeeded" || job.status === "failed";
   const conclusion = job.status === "succeeded" ? "success" : job.status === "failed" ? "failure" : null;
+  const probeErrorType = typeof job.result?.probeErrorType === "string"
+    && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(job.result.probeErrorType)
+    ? job.result.probeErrorType
+    : null;
+  const probeErrorSuffix = typeof job.result?.probeOutcome === "string" && probeErrorType
+    ? `（錯誤類別：${probeErrorType}）`
+    : "";
   const steps = (job.result?.stores ?? []).flatMap((store) => Object.entries(store.steps ?? {}).map(([key, value]) => ({
     name: `${store.store}・${STEP_LABELS[key] ?? key}`,
     status: value === "skip" ? "skipped" : value === "fail" || value === "partial" || value === "ok" ? "completed" : "in_progress",
@@ -147,11 +155,11 @@ export function containerJobStatus(job: ReportRunnerJob | null, requestId = ""):
       status: terminal ? "completed" : job.status === "queued" ? "queued" : "in_progress",
       conclusion,
       title: job.requestId,
-      ...(typeof job.error === "string" && job.error ? { error: job.error } : {}),
+      ...(typeof job.error === "string" && job.error ? { error: `${job.error}${probeErrorSuffix}` } : {}),
       ...(typeof job.result?.reportMarkdown === "string" && job.result.reportMarkdown
         ? { reportMarkdown: job.result.reportMarkdown }
         : typeof job.result?.probeSummary === "string" && job.result.probeSummary
-          ? { reportMarkdown: job.result.probeSummary }
+          ? { reportMarkdown: `${job.result.probeSummary}${probeErrorSuffix}` }
           : {}),
     }],
     steps,
