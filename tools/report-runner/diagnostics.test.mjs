@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendTail, cyberbizFailureMessage, safeErrorMessage } from "./diagnostics.mjs";
+import { appendTail, cyberbizFailureMessage, pythonExceptionType, safeErrorMessage } from "./diagnostics.mjs";
 
 test("keeps only the bounded stderr tail", () => {
   assert.equal(appendTail("abcdef", "ghi", 5), "efghi");
+});
+
+test("extracts only a Python exception class from traceback stderr", () => {
+  assert.equal(pythonExceptionType('Traceback (most recent call last):\n  File "probe.py", line 1, in run\nModuleNotFoundError: No module named \'private-module\''), "ModuleNotFoundError");
+  assert.equal(pythonExceptionType("Traceback (most recent call last):\nRuntimeError: password=private-value"), "RuntimeError");
+  assert.equal(pythonExceptionType("ordinary stderr without an exception"), null);
 });
 
 test("uses sanitized stderr when the driver result and stdout contain no failure", () => {
