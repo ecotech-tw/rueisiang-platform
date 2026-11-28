@@ -111,6 +111,29 @@ describe("CYBERBIZ report runner routing", () => {
     });
   });
 
+  it("把登入探測的安全錯誤類別放進狀態摘要，不回傳非白名單文字", () => {
+    const job = {
+      requestId: "cf-probe-123456",
+      status: "failed",
+      error: "登入操作發生錯誤。",
+      result: {
+        probeOutcome: "automation_error",
+        probeErrorType: "TimeoutError",
+        probeSummary: "登入測試（中和環球）：登入操作發生錯誤。",
+      },
+    };
+    expect(containerJobStatus(job).runs[0]).toMatchObject({
+      error: "登入操作發生錯誤。（錯誤類別：TimeoutError）",
+      reportMarkdown: "登入測試（中和環球）：登入操作發生錯誤。（錯誤類別：TimeoutError）",
+    });
+
+    const unsafe = containerJobStatus({
+      ...job,
+      result: { ...job.result, probeErrorType: "TimeoutError\nsecret=value" },
+    });
+    expect(unsafe.runs[0]?.error).toBe(job.error);
+  });
+
   it("reads shared DO status without requiring GitHub configuration", async () => {
     const fetch = vi.fn().mockResolvedValue(Response.json({ requestId: "cf-request-123456", status: "running" }));
     const configured = env({ REPORT_RUNNER: { idFromName: () => "shared", get: () => ({ fetch }) } as never });
