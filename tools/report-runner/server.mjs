@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { processShopeeWorkbook, previewFromSummary } from "../shopee-sales-report-export/driver.mjs";
 import { loadConfig } from "../shopee-sales-report-export/lib/common.mjs";
-import { appendTail, cyberbizFailureMessage, safeErrorMessage } from "./diagnostics.mjs";
+import { appendTail, cyberbizFailureMessage, pythonExceptionType, safeErrorMessage } from "./diagnostics.mjs";
 import { cyberbizLoginProbeValidationReason } from "./request-validation.mjs";
 
 const PORT = 8080;
@@ -15,6 +15,7 @@ const MAX_CYBERBIZ_JOB_RUNTIME_MS = 55 * 60_000;
 const CHILD_TERMINATION_GRACE_MS = 10_000;
 const MAX_CHILD_STDERR_CHARS = 16_000;
 const MAX_CHILD_STDOUT_ERROR_CHARS = 2_000;
+const MAX_PROBE_STDERR_CHARS = 2_000;
 const CYBERBIZ_PROBE_ERROR_STAGES = new Set([
   "classify_initial_page",
   "verify_login_fields",
@@ -308,10 +309,12 @@ async function runCyberbizLoginProbe(payload, job) {
       CYBERBIZ_LOGIN_PROBE_STORE: payload.storeName,
     },
     detached: process.platform !== "win32",
-    stdio: ["ignore", "pipe", "ignore"],
+    stdio: ["ignore", "pipe", "pipe"],
   });
   child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
   let stdout = "";
+  let stderr = "";
   let timedOut = false;
   let spawnError;
   let forceKillTimer;
@@ -334,6 +337,9 @@ async function runCyberbizLoginProbe(payload, job) {
   child.stdout.on("data", (chunk) => {
     stdout = appendTail(stdout, chunk, 4_000);
   });
+  child.stderr.on("data", (chunk) => {
+    stderr = appendTail(stderr, chunk, MAX_PROBE_STDERR_CHARS);
+  });
   return new Promise((resolve) => {
     child.once("close", (code) => {
       clearTimeout(timeout);
@@ -352,6 +358,9 @@ async function runCyberbizLoginProbe(payload, job) {
       const challengeResolutionConfirmed = probe?.challengeResolutionConfirmed === true;
       const probeErrorType = typeof probe?.errorType === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(probe.errorType)
         ? probe.errorType
+        : probe ? null : pythonExceptionType(stderr) ?? (spawnError ? "SpawnError" : null);
+      const spawnErrorCode = typeof spawnError?.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(spawnError.code)
+        ? spawnError.code
         : null;
       const probeErrorStage = typeof probe?.errorStage === "string" && CYBERBIZ_PROBE_ERROR_STAGES.has(probe.errorStage)
         ? probe.errorStage
@@ -376,7 +385,9 @@ async function runCyberbizLoginProbe(payload, job) {
         invalid_runner_config: "CYBERBIZ 網址設定無效",
         unexpected_login_form: "登入欄位與預期不同",
         unknown: "無法分類登入結果",
-        probe_failed: "無法取得登入探測結果",
+        probe_failed: probeErrorType
+          ? `無法取得登入探測結果（${probeErrorType}${spawnErrorCode ? `；${spawnErrorCode}` : ""}）`
+          : "無法取得登入探測結果",
       };
       const outcomeLabel = loginReached
         ? challengeResolutionConfirmed

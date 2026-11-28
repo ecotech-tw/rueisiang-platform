@@ -13,6 +13,14 @@ export function appendTail(current, chunk, maxLength) {
   return combined.length > maxLength ? combined.slice(-maxLength) : combined;
 }
 
+export function pythonExceptionType(stderr) {
+  const text = String(stderr ?? "").trim();
+  if (!/^Traceback \(most recent call last\):$/m.test(text)) return null;
+  const finalLine = text.split(/\r?\n/).at(-1) ?? "";
+  const match = /^(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)\s*:/u.exec(finalLine);
+  return match?.[1] && match[1].length <= 64 ? match[1] : null;
+}
+
 export function cyberbizFailureMessage({ errors = [], driverFailure = "", stdoutFailure = "", stderrFailure = "" }) {
   return errors.join("；").slice(0, 2_000)
     || driverFailure
