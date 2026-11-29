@@ -119,18 +119,24 @@ describe("CYBERBIZ report runner routing", () => {
       result: {
         probeOutcome: "automation_error",
         probeErrorType: "TimeoutError",
-        probeErrorStage: "fill_username",
+        probeErrorStage: "submit_login",
+        probeErrorPageState: "login_form",
         probeSummary: "登入測試（中和環球）：登入操作發生錯誤。",
       },
     };
     expect(containerJobStatus(job).runs[0]).toMatchObject({
-      error: "登入操作發生錯誤。（錯誤類別：TimeoutError；操作階段：填入帳號）",
-      reportMarkdown: "登入測試（中和環球）：登入操作發生錯誤。（錯誤類別：TimeoutError；操作階段：填入帳號）",
+      error: "登入操作發生錯誤。（錯誤類別：TimeoutError；操作階段：送出登入；點擊後頁面：仍在登入表單）",
+      reportMarkdown: "登入測試（中和環球）：登入操作發生錯誤。（錯誤類別：TimeoutError；操作階段：送出登入；點擊後頁面：仍在登入表單）",
     });
 
     const unsafe = containerJobStatus({
       ...job,
-      result: { ...job.result, probeErrorType: "TimeoutError\nsecret=value", probeErrorStage: "private_stage" },
+      result: {
+        ...job.result,
+        probeErrorType: "TimeoutError\nsecret=value",
+        probeErrorStage: "private_stage",
+        probeErrorPageState: "private_state",
+      },
     });
     expect(unsafe.runs[0]?.error).toBe(job.error);
 
@@ -141,6 +147,7 @@ describe("CYBERBIZ report runner routing", () => {
         ...job.result,
         probeOutcome: "fetcher_error",
         probeErrorStage: undefined,
+        probeErrorPageState: undefined,
         probeSummary: "Scrapling 瀏覽器執行失敗（TimeoutError）",
       },
     });

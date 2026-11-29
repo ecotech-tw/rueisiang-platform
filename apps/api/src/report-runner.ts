@@ -42,6 +42,7 @@ export interface ReportRunnerJob {
     probeOutcome?: string;
     probeErrorType?: string;
     probeErrorStage?: string;
+    probeErrorPageState?: string;
     challengeResolutionConfirmed?: boolean;
     probeSummary?: string;
   } | null;
@@ -137,6 +138,15 @@ const PROBE_ERROR_STAGE_LABELS: Record<string, string> = {
   wait_login_outcome: "等待登入結果",
 };
 
+const PROBE_ERROR_PAGE_STATE_LABELS: Record<string, string> = {
+  two_factor_required: "2FA 頁面",
+  target_store_visible: "已登入並找到測試店",
+  signed_in: "已登入",
+  cloudflare_challenge: "Cloudflare challenge",
+  login_form: "仍在登入表單",
+  unknown: "無法分類",
+};
+
 export function containerJobStatus(job: ReportRunnerJob | null, requestId = ""): {
   runs: Array<{ id: number; status: string; conclusion: string | null; title: string; error?: string; reportMarkdown?: string }>;
   steps: Array<{ name: string; status: string; conclusion: string | null }>;
@@ -157,10 +167,14 @@ export function containerJobStatus(job: ReportRunnerJob | null, requestId = ""):
   const probeErrorStage = isLoginProbe && typeof job.result?.probeErrorStage === "string"
     ? PROBE_ERROR_STAGE_LABELS[job.result.probeErrorStage] ?? null
     : null;
+  const probeErrorPageState = isLoginProbe && typeof job.result?.probeErrorPageState === "string"
+    ? PROBE_ERROR_PAGE_STATE_LABELS[job.result.probeErrorPageState] ?? null
+    : null;
   const diagnosticSuffix = (source: string | undefined) => {
     const parts = [
       probeErrorType && !source?.includes(probeErrorType) ? `錯誤類別：${probeErrorType}` : null,
       probeErrorStage && !source?.includes(probeErrorStage) ? `操作階段：${probeErrorStage}` : null,
+      probeErrorPageState && !source?.includes(probeErrorPageState) ? `點擊後頁面：${probeErrorPageState}` : null,
     ].filter((part): part is string => Boolean(part));
     return parts.length ? `（${parts.join("；")}）` : "";
   };

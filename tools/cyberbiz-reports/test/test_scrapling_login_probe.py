@@ -40,11 +40,16 @@ class Locator:
         self.page.click_calls.append(self.selector)
         self.page.click_options.append(options)
         if self.selector == "login-button":
-            self.page.visible.add(probe.TWO_FACTOR_SELECTOR)
+            if self.page.login_state_after_click:
+                self.page.visible.add(self.page.login_state_after_click)
+            elif not self.page.timeout_on_login_click:
+                self.page.visible.add(probe.TWO_FACTOR_SELECTOR)
+            if self.page.timeout_on_login_click:
+                raise TimeoutError("private navigation details and password=secret")
 
 
 class Page:
-    def __init__(self, *, visible=(), title="", body="", has_response=False, store_labels=(), timeout_on_fill=None, transition_after_wait=None):
+    def __init__(self, *, visible=(), title="", body="", has_response=False, store_labels=(), timeout_on_fill=None, transition_after_wait=None, timeout_on_login_click=False, login_state_after_click=None):
         self.visible = set(visible)
         self.title_text = title
         self.body = body
@@ -54,6 +59,8 @@ class Page:
         self.click_calls = []
         self.click_options = []
         self.transition_after_wait = transition_after_wait
+        self.timeout_on_login_click = timeout_on_login_click
+        self.login_state_after_click = login_state_after_click
         self.wait_count = 0
 
     def locator(self, selector):
@@ -104,8 +111,34 @@ class ScraplingLoginProbeTests(unittest.TestCase):
         self.assertEqual(page.click_calls, [close_selector, "login-button"])
         self.assertEqual(page.click_options, [
             {"timeout": 3_000, "force": True},
-            {"timeout": 10_000, "no_wait_after": True},
+            {"timeout": 10_000},
         ])
+
+    def test_submit_click_timeout_recovers_when_login_state_is_visible(self):
+        page = Page(
+            visible=probe.LOGIN_FIELDS,
+            timeout_on_login_click=True,
+            login_state_after_click=probe.TWO_FACTOR_SELECTOR,
+        )
+        result = {"outcome": "not_started"}
+
+        probe.run_login_page_action(page, probe.TEST_STORE_NAME, "private-user", "private-password", result)
+
+        self.assertEqual(result["outcome"], "two_factor_required")
+        self.assertNotIn("errorType", result)
+
+    def test_submit_click_timeout_records_safe_state_when_login_form_remains(self):
+        page = Page(visible=probe.LOGIN_FIELDS, timeout_on_login_click=True)
+        result = {"outcome": "not_started"}
+
+        probe.run_login_page_action(page, probe.TEST_STORE_NAME, "private-user", "private-password", result)
+
+        self.assertEqual(result["outcome"], "automation_error")
+        self.assertEqual(result["errorType"], "TimeoutError")
+        self.assertEqual(result["errorStage"], "submit_login")
+        self.assertEqual(result["errorPageState"], "login_form")
+        self.assertNotIn("private", str(result))
+        self.assertNotIn("secret", str(result))
 
     def test_wait_for_login_outcome_waits_through_transient_unknown_page(self):
         page = Page(transition_after_wait=probe.TWO_FACTOR_SELECTOR)
