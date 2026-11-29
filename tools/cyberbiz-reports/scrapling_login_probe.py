@@ -132,8 +132,9 @@ def classify_page(page, store_name: str) -> str:
 
 def wait_for_login_outcome(page, store_name: str, timeout_seconds: float = 20) -> str:
     deadline = time.monotonic() + timeout_seconds
+    terminal_outcomes = ("two_factor_required", "target_store_visible", "signed_in")
     outcome = classify_page(page, store_name)
-    while outcome == "login_form" and time.monotonic() < deadline:
+    while outcome not in terminal_outcomes and time.monotonic() < deadline:
         page.wait_for_timeout(250)
         outcome = classify_page(page, store_name)
     return outcome
@@ -177,7 +178,7 @@ def run_login_page_action(page, store_name: str, username: str, password: str, r
         stage = "fill_password"
         page.locator(LOGIN_FIELDS[1]).fill(password)
         stage = "submit_login"
-        page.get_by_role("button", name="登入", exact=True).click()
+        page.get_by_role("button", name="登入", exact=True).click(timeout=10_000, no_wait_after=True)
         stage = "wait_login_outcome"
         result["outcome"] = wait_for_login_outcome(page, store_name)
     except Exception as error:
