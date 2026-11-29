@@ -27,6 +27,14 @@ const CYBERBIZ_PROBE_ERROR_STAGES = new Set([
   "submit_login",
   "wait_login_outcome",
 ]);
+const CYBERBIZ_PROBE_ERROR_PAGE_STATES = new Set([
+  "two_factor_required",
+  "target_store_visible",
+  "signed_in",
+  "cloudflare_challenge",
+  "login_form",
+  "unknown",
+]);
 const jobs = new Map();
 
 function send(response, status, value) {
@@ -368,6 +376,9 @@ async function runCyberbizLoginProbe(payload, job) {
       const probeErrorStage = typeof probe?.errorStage === "string" && CYBERBIZ_PROBE_ERROR_STAGES.has(probe.errorStage)
         ? probe.errorStage
         : null;
+      const probeErrorPageState = typeof probe?.errorPageState === "string" && CYBERBIZ_PROBE_ERROR_PAGE_STATES.has(probe.errorPageState)
+        ? probe.errorPageState
+        : null;
       const loginReached = ["two_factor_required", "target_store_visible", "signed_in"].includes(outcome);
       const successful = !timedOut && !spawnError && code === 0 && loginReached && challengeResolutionConfirmed;
       const labels = {
@@ -404,6 +415,7 @@ async function runCyberbizLoginProbe(payload, job) {
         probeSummary: summary,
         ...(probeErrorType ? { probeErrorType } : {}),
         ...(probeErrorStage ? { probeErrorStage } : {}),
+        ...(probeErrorPageState ? { probeErrorPageState } : {}),
       };
       if (successful) {
         job.status = "succeeded";
