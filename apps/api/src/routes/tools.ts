@@ -73,6 +73,7 @@ function isValidDate(value: string): boolean {
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
 import { cyberbizSales } from "./cyberbiz-sales.js";
+import { cyberbizReportUpload } from "./cyberbiz-report-upload.js";
 import {
   containerJobStatus,
   containerRunnerConfigured,
@@ -200,6 +201,7 @@ export const tools = new Hono<AppEnv>()
   .route("/cyberbiz-sales", cyberbizSales)
   .route("/shop-report", shopReport)
   .route("/reports/runs", reportRuns)
+  .route("/reports/cyberbiz/upload", cyberbizReportUpload)
 
   .get("/reports/momo/scopes", requirePermission("tools:momo-report:run"), async (c) => {
     const scopes = await listReportManagementScopes(c.get("db"));

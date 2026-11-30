@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { StoreLocatorPublicationStatus, StoreLocatorPublicationResult } from "@rueisiang/db/store-locator-publication-fields";
+import type { CyberbizUploadKind } from "./reports/cyberbiz-upload-parser.js";
 
 interface PayoutStoreSummary {
   name: string;
@@ -437,6 +438,36 @@ export function useReportRuns(kind?: ReportRunKind) {
     queryFn: () => call<{ runs: ReportRunListRow[] }>(
       `/api/tools/reports/runs${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`,
     ),
+  });
+}
+
+export interface CyberbizUploadResult {
+  kind: CyberbizUploadKind;
+  scopeId: string;
+  rowCount: number;
+  skippedSkus?: string[];
+  salesTotals?: { grossQuantity: number; returnQuantity: number; netQuantity: number; salesAmount: number };
+}
+
+export function useCyberbizUploadScopes(kind: CyberbizUploadKind) {
+  return useQuery({
+    queryKey: ["tools", "reports", "cyberbiz-upload", kind, "scopes"],
+    queryFn: () => call<{ scopes: { id: string; name: string }[] }>(`/api/tools/reports/cyberbiz/upload/${kind}/scopes`),
+  });
+}
+
+export function useImportCyberbizUpload(kind: CyberbizUploadKind) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { scopeId: string; sourceFileName: string; cells: [string, string | number][]; maxRow: number }) =>
+      call<CyberbizUploadResult>(`/api/tools/reports/cyberbiz/upload/${kind}/import`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ["tools"] });
+      void client.invalidateQueries({ queryKey: ["reports"] });
+    },
   });
 }
 

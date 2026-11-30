@@ -1,0 +1,99 @@
+import * as XLSX from "xlsx";
+import { describe, expect, it } from "vitest";
+import { parseCyberbizUpload } from "./cyberbiz-upload-parser.js";
+
+function file(rows: unknown[][], name = "report.xlsx") {
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(rows), "報表");
+  const buffer = XLSX.write(workbook, { bookType: "xlsx", type: "array" }) as ArrayBuffer;
+  return { name, size: buffer.byteLength, arrayBuffer: async () => buffer };
+}
+
+function payout() {
+  return [
+    ["日期: 2026-07-01 00:00:00 +0800 ~ 2026-07-31 23:59:59 +0800"],
+    ["關帳時間", "入庫金額", "零用金變化", "收入類型", "收入金額", "POS機", "操作人員", "公司POS", "櫃位POS"],
+    ["2026-07-02 12:00:00", 9999, 123, "現金", 200, "POS1", "人員", 500, 999],
+    ["2026-07-02 18:00:00", 9999, 0, "信用卡", "1,200"],
+    ["2026-07-03 18:00:00", 0, 0, "退款", -100],
+  ];
+}
+
+function sales(range = "2026-07-01 00:00:00 +0800 ~ 2026-07-31 23:59:59 +0800") {
+  return [
+    [`日期: ${range}`],
+    ["商品名稱", "SKU", "類別", "銷售數量", "退回數量", "淨銷售數量", "售額總計"],
+    ["香皂", "SOAP-001", "沐浴", 5, 1, 4, 320],
+    ["總計", "", "", 5, 1, 4, 320],
+  ];
+}
+
+describe("CYBERBIZ 手動上傳解析", () => {
+  it("以收入金額按日彙總，忽略入庫、零用金及人工對帳欄位", async () => {
+    const result = await parseCyberbizUpload(file(payout()), "payout");
+    expect(result.preview).toEqual({ kind: "payout", coverageStart: "2026-07-01", coverageEnd: "2026-07-31", rows: [
+      { businessDate: "2026-07-02", payoutAmount: 1400 },
+      { businessDate: "2026-07-03", payoutAmount: -100 },
+    ], total: 1300 });
+    expect(result.sheet.maxRow).toBe(5);
+  });
+
+  it("銷售依標題找欄位，保留退貨與報表售額，不另算單價", async () => {
+    const result = await parseCyberbizUpload(file(sales()), "sales");
+    expect(result.preview).toMatchObject({ kind: "sales", reportMonth: "2026-07", rows: [
+      { sku: "SOAP-001", productName: "香皂", category: "沐浴", grossQuantity: 5, returnQuantity: 1, netQuantity: 4, salesAmount: 320 },
+    ], totals: { grossQuantity: 5, returnQuantity: 1, netQuantity: 4, salesAmount: 320 } });
+  });
+
+  it.each([
+    "2026-07-02 00:00:00 +0800 ~ 2026-07-31 23:59:59 +0800",
+    "2026-07-01 00:00:00 +0800 ~ 2026-08-31 23:59:59 +0800",
+    "2026-12-01 00:00:00 +0800 ~ 2027-01-31 23:59:59 +0800",
+  ])("不把非單一整月區間當作月報：%s", async (range) => {
+    await expect(parseCyberbizUpload(file(sales(range)), "sales")).rejects.toThrow("單一完整月份");
+  });
+
+  it("接受閏年完整二月", async () => {
+    const result = await parseCyberbizUpload(file(sales("2028-02-01 00:00:00 +0800 ~ 2028-02-29 23:59:59 +0800")), "sales");
+    expect(result.preview).toMatchObject({ reportMonth: "2028-02" });
+  });
+
+  it("總計對不上或有缺 SKU 的商品時不產生可匯入預覽", async () => {
+    const mismatch = sales();
+    mismatch[3]![6] = 321;
+    await expect(parseCyberbizUpload(file(mismatch), "sales")).rejects.toThrow("合計不一致");
+    const missing = sales();
+    missing[2]![1] = "";
+    await expect(parseCyberbizUpload(file(missing), "sales")).rejects.toThrow();
+    const partlyMissing = sales();
+    partlyMissing.splice(3, 0, ["未知商品", "", "", 1, 0, 1, 10]);
+    partlyMissing[4] = ["總計", "", "", 6, 1, 5, 330];
+    await expect(parseCyberbizUpload(file(partlyMissing), "sales")).rejects.toThrow("缺少 SKU");
+  });
+
+  it("空檔、錯誤類型、錯誤表頭不會當成零元匯入", async () => {
+    await expect(parseCyberbizUpload(file(payout(), "report.csv"), "payout")).rejects.toThrow("XLSX");
+    await expect(parseCyberbizUpload(file(payout().slice(0, 2)), "payout")).rejects.toThrow("沒有任何資料");
+    await expect(parseCyberbizUpload(file(sales()), "payout")).rejects.toThrow("收入金額");
+    const missing = payout();
+    missing[2]![4] = "";
+    await expect(parseCyberbizUpload(file(missing), "payout")).rejects.toThrow("缺少收入金額");
+  });
+
+  it("擋下範圍外、不存在的日期與不安全金額", async () => {
+    for (const date of ["2026-06-30", "2026-07-32"]) {
+      const rows = payout();
+      rows[2]![0] = date;
+      await expect(parseCyberbizUpload(file(rows), "payout")).rejects.toThrow();
+    }
+    for (const amount of [1.5, Number.MAX_SAFE_INTEGER, "不是金額"]) {
+      const rows = payout();
+      rows[2]![4] = amount;
+      await expect(parseCyberbizUpload(file(rows), "payout")).rejects.toThrow();
+    }
+  });
+
+  it("檔案大小限制在讀檔之前檢查", async () => {
+    await expect(parseCyberbizUpload({ name: "big.xlsx", size: 26 * 1024 * 1024, arrayBuffer: async () => { throw new Error("不應讀取"); } }, "sales")).rejects.toThrow("25 MB");
+  });
+});

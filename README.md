@@ -267,6 +267,17 @@ Container 模式需先由管理者配置 Cloudflare secrets 並完成受控 smok
 根目錄、欄位公式與預設店別），由維護者管。平台觸發 workflow 時，Worker 會把 D1 的店別、
 scope ID 與 Drive 設定放進 `stores_json`，runner 以這次執行的輸入為準。
 
+### CYBERBIZ 手動上傳
+
+「上傳報表」頁也接受 CYBERBIZ 的原始 XLSX 出金表與商品銷售總表；出金與銷售分別沿用
+`tools:payout:run`、`tools:cyberbiz-sales:run` 權限，不依賴 runner 或外部登入憑證。
+解析規則由瀏覽器與自動 driver 共用，API 寫入前會重新驗證儲存格。上傳只更新平台報表，
+不保存原始檔、不補 Drive 公式，也不修改 Drive 檔案；店別由同仁確認，原始內容不能驗證店名。
+
+出金按關帳日期加總收入金額，重傳更新同日資料、不累加；銷售只接受單一完整月份，
+沿用既有 SKU 對應並取代該店該月的系統匯入資料。人工修訂仍優先，未對應 SKU 會回報待處理。
+手動上傳留在共用執行紀錄，不會被自動下載頁誤認為要追蹤的 runner 工作。
+
 ### 需要哪些 secret
 
 設在**本 repo** 的 Settings → Secrets and variables → Actions：

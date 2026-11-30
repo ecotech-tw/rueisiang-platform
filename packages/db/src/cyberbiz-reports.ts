@@ -79,6 +79,8 @@ async function listTargetRuns(db: Database, reportKind?: CyberbizReportRunKind, 
       // 也會留下 report_runs，但那些 requestId 不存在於 GitHub run-name，不能拿來當「上一次執行」。
       sql`${reportRuns.requestId} NOT LIKE 'cyberbiz-ingest:%'`,
       sql`${reportRuns.requestId} NOT LIKE 'target-import:%'`,
+      // 手動上傳留在共用執行紀錄，不可被自動下載頁當成尚待追蹤的 runner 工作。
+      sql`${reportRuns.requestId} NOT LIKE 'cyberbiz-upload:%'`,
       // 官網對帳單同時開 imports_sales 與 imports_payout，不排除的話門市的兩個
       // 執行頁都會把它列進「最近執行」。見 shop-report.ts 的檔頭。
       sql`${reportRuns.requestId} NOT LIKE ${`${SHOP_REQUEST_PREFIX}%`}`,
