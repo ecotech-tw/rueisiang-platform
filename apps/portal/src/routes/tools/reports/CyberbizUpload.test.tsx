@@ -1,0 +1,161 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  permissions: new Set<string>(),
+  parse: vi.fn(),
+  mutate: vi.fn(),
+  toast: vi.fn(),
+  pending: false,
+  scopeKind: "",
+  scopes: [{ id: "store-a", name: "甲店" }, { id: "store-b", name: "乙店" }],
+}));
+vi.mock("../../../auth/session.js", () => ({ useSession: () => ({ permissions: mocks.permissions }) }));
+vi.mock("../../../shell/Toast.js", () => ({ useToast: () => ({ show: mocks.toast }) }));
+vi.mock("../../../shell/usePageTitle.js", () => ({ usePageTitle: () => undefined }));
+vi.mock("../api.js", () => ({
+  useCyberbizUploadScopes: (kind: string) => {
+    mocks.scopeKind = kind;
+    return { isPending: false, error: null, data: { scopes: mocks.scopes } };
+  },
+  useImportCyberbizUpload: () => ({ isPending: mocks.pending, error: null, mutate: mocks.mutate, reset: vi.fn() }),
+}));
+vi.mock("./cyberbiz-upload-parser.js", () => ({ parseCyberbizUpload: mocks.parse }));
+vi.mock("./MoPlusUpload.js", () => ({ MoPlusUpload: () => <div>Mo+ 表單</div> }));
+vi.mock("../ShopeeSales.js", () => ({ ShopeeSales: () => <div>蝦皮表單</div> }));
+
+import { UploadReports } from "./UploadReports.js";
+import { useReportTabs } from "./ReportsLayout.js";
+
+let root: Root;
+let host: HTMLDivElement;
+const parsed = {
+  sheet: { cells: [["A1", "報表內容"]], maxRow: 3 },
+  preview: { kind: "payout", coverageStart: "2026-07-01", coverageEnd: "2026-07-31", rows: [{ businessDate: "2026-07-02", payoutAmount: 300 }], total: 300 },
+};
+
+beforeEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  mocks.permissions = new Set(["tools:payout:run", "tools:cyberbiz-sales:run"]);
+  mocks.pending = false;
+  mocks.scopes = [{ id: "store-a", name: "甲店" }, { id: "store-b", name: "乙店" }];
+  mocks.parse.mockReset().mockResolvedValue(parsed);
+  mocks.mutate.mockReset();
+  mocks.toast.mockReset();
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  document.body.innerHTML = "";
+});
+
+async function mount() {
+  await act(async () => root.render(<MemoryRouter><UploadReports /></MemoryRouter>));
+}
+async function chooseFile(name = "payout.xlsx") {
+  const input = host.querySelector<HTMLInputElement>('input[type="file"]')!;
+  Object.defineProperty(input, "files", { configurable: true, value: [new File(["data"], name)] });
+  await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
+}
+async function submit() {
+  await act(async () => host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+}
+async function chooseOption(buttonText: string, optionText: string) {
+  const button = [...host.querySelectorAll("button")].find((button) => button.textContent?.includes(buttonText))!;
+  await act(async () => button.click());
+  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((option) => option.textContent?.includes(optionText))!;
+  await act(async () => option.click());
+}
+
+function Tabs() {
+  const { tabs } = useReportTabs();
+  return <div>{tabs.map((tab) => <span key={tab.to}>{tab.label}</span>)}</div>;
+}
+
+describe("上傳報表頁的 CYBERBIZ 入口", () => {
+  it("有出金執行權限即可在原上傳頁與分頁找到 CYBERBIZ", async () => {
+    mocks.permissions = new Set(["tools:payout:run"]);
+    await mount();
+    expect(host.textContent).toContain("上傳報表");
+    expect(host.textContent).toContain("CYBERBIZ 報表");
+    expect(mocks.scopeKind).toBe("payout");
+    await act(async () => root.render(<Tabs />));
+    expect(host.textContent).toContain("上傳報表");
+  });
+
+  it("僅有銷售權限時不查出金資料，沒有執行權限時不顯示上傳表單", async () => {
+    mocks.permissions = new Set(["tools:cyberbiz-sales:run"]);
+    await mount();
+    expect(mocks.scopeKind).toBe("sales");
+    expect(host.textContent).toContain("商品銷售總表");
+    mocks.permissions = new Set();
+    await mount();
+    expect(host.textContent).toContain("沒有任何上傳報表的執行權限");
+    expect(host.querySelector('input[type="file"]')).toBeNull();
+  });
+
+  it("先解析預覽、不寫資料；確認才匯入所選店別且清空檔案", async () => {
+    mocks.mutate.mockImplementation((_input, options) => options.onSuccess({ kind: "payout", scopeId: "store-a", rowCount: 1 }));
+    await mount();
+    await chooseFile();
+    await submit();
+    expect(mocks.parse).toHaveBeenCalledWith(expect.objectContaining({ name: "payout.xlsx" }), "payout");
+    expect(mocks.mutate).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("確認匯入");
+    expect(host.textContent).toContain("NT$300");
+    await submit();
+    expect(mocks.mutate).toHaveBeenCalledWith({ scopeId: "store-a", sourceFileName: "payout.xlsx", ...parsed.sheet }, expect.any(Object));
+    expect(host.textContent).toContain("甲店已匯入 1 筆每日出金資料");
+    expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+  });
+
+  it("更換檔案、店別或報表類型都作廢舊預覽", async () => {
+    await mount();
+    await chooseFile();
+    await submit();
+    await chooseFile("replacement.xlsx");
+    expect(host.querySelector('button[type="submit"]')?.textContent).toBe("解析並預覽");
+    await submit();
+    await chooseOption("甲店", "乙店");
+    expect(host.querySelector('button[type="submit"]')?.textContent).toBe("解析並預覽");
+    await submit();
+    await chooseOption("出金表", "商品銷售總表");
+    expect(mocks.scopeKind).toBe("sales");
+    expect(host.querySelector('button[type="submit"]')?.textContent).toBe("解析並預覽");
+    expect(mocks.mutate).not.toHaveBeenCalled();
+  });
+
+  it("背景更新移除原店別時作廢預覽，不自動改匯入另一家店", async () => {
+    await mount();
+    await chooseFile();
+    await submit();
+    expect(host.querySelector('button[type="submit"]')?.textContent).toBe("確認匯入");
+    mocks.scopes = [{ id: "store-b", name: "乙店" }];
+    await mount();
+    expect(host.querySelector('button[type="submit"]')?.textContent).toBe("解析並預覽");
+    expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+    await submit();
+    expect(mocks.mutate).not.toHaveBeenCalled();
+    mocks.scopes = [{ id: "store-a", name: "甲店" }, { id: "store-b", name: "乙店" }];
+    await mount();
+    expect(host.querySelector('button[type="submit"]')?.textContent).toBe("解析並預覽");
+  });
+
+  it("解析錯誤不保留可確認狀態，匯入處理中會停用表單", async () => {
+    mocks.parse.mockRejectedValueOnce(new Error("商品銷售報表必須是單一完整月份"));
+    await mount();
+    await chooseFile();
+    await submit();
+    expect(host.textContent).toContain("單一完整月份");
+    expect(host.querySelector('button[type="submit"]')?.textContent).toBe("解析並預覽");
+    mocks.pending = true;
+    await mount();
+    expect(host.querySelector<HTMLInputElement>('input[type="file"]')?.disabled).toBe(true);
+    expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+  });
+});
