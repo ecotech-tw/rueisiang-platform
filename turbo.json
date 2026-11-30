@@ -1,5 +1,6 @@
 {
   "$schema": "https://turbo.build/schema.json",
+  "globalDependencies": ["tools/cyberbiz-reports/lib/report-cells.*"],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
