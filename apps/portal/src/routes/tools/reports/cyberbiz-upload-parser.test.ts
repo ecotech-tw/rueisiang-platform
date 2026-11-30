@@ -93,6 +93,15 @@ describe("CYBERBIZ 手動上傳解析", () => {
     }
   });
 
+  it("保留 XLSX 儲存格型別，不把 Excel 錯誤碼當成金額", async () => {
+    const workbook = XLSX.utils.book_new();
+    const worksheet = XLSX.utils.aoa_to_sheet(payout());
+    worksheet["E3"] = { t: "e", v: 7 };
+    XLSX.utils.book_append_sheet(workbook, worksheet, "出金表");
+    const buffer = XLSX.write(workbook, { bookType: "xlsx", type: "array" }) as ArrayBuffer;
+    await expect(parseCyberbizUpload({ name: "error.xlsx", size: buffer.byteLength, arrayBuffer: async () => buffer }, "payout")).rejects.toThrow("E3 含有 Excel 錯誤");
+  });
+
   it("檔案大小限制在讀檔之前檢查", async () => {
     await expect(parseCyberbizUpload({ name: "big.xlsx", size: 26 * 1024 * 1024, arrayBuffer: async () => { throw new Error("不應讀取"); } }, "sales")).rejects.toThrow("25 MB");
   });

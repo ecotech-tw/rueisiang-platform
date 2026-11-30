@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   toast: vi.fn(),
   pending: false,
   scopeKind: "",
+  scopes: [{ id: "store-a", name: "甲店" }, { id: "store-b", name: "乙店" }],
 }));
 vi.mock("../../../auth/session.js", () => ({ useSession: () => ({ permissions: mocks.permissions }) }));
 vi.mock("../../../shell/Toast.js", () => ({ useToast: () => ({ show: mocks.toast }) }));
@@ -18,7 +19,7 @@ vi.mock("../../../shell/usePageTitle.js", () => ({ usePageTitle: () => undefined
 vi.mock("../api.js", () => ({
   useCyberbizUploadScopes: (kind: string) => {
     mocks.scopeKind = kind;
-    return { isPending: false, error: null, data: { scopes: [{ id: "store-a", name: "甲店" }, { id: "store-b", name: "乙店" }] } };
+    return { isPending: false, error: null, data: { scopes: mocks.scopes } };
   },
   useImportCyberbizUpload: () => ({ isPending: mocks.pending, error: null, mutate: mocks.mutate, reset: vi.fn() }),
 }));
@@ -40,6 +41,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   mocks.permissions = new Set(["tools:payout:run", "tools:cyberbiz-sales:run"]);
   mocks.pending = false;
+  mocks.scopes = [{ id: "store-a", name: "甲店" }, { id: "store-b", name: "乙店" }];
   mocks.parse.mockReset().mockResolvedValue(parsed);
   mocks.mutate.mockReset();
   mocks.toast.mockReset();
@@ -126,6 +128,22 @@ describe("上傳報表頁的 CYBERBIZ 入口", () => {
     expect(mocks.scopeKind).toBe("sales");
     expect(host.querySelector('button[type="submit"]')?.textContent).toBe("解析並預覽");
     expect(mocks.mutate).not.toHaveBeenCalled();
+  });
+
+  it("背景更新移除原店別時作廢預覽，不自動改匯入另一家店", async () => {
+    await mount();
+    await chooseFile();
+    await submit();
+    expect(host.querySelector('button[type="submit"]')?.textContent).toBe("確認匯入");
+    mocks.scopes = [{ id: "store-b", name: "乙店" }];
+    await mount();
+    expect(host.querySelector('button[type="submit"]')?.textContent).toBe("解析並預覽");
+    expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+    await submit();
+    expect(mocks.mutate).not.toHaveBeenCalled();
+    mocks.scopes = [{ id: "store-a", name: "甲店" }, { id: "store-b", name: "乙店" }];
+    await mount();
+    expect(host.querySelector('button[type="submit"]')?.textContent).toBe("解析並預覽");
   });
 
   it("解析錯誤不保留可確認狀態，匯入處理中會停用表單", async () => {

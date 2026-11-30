@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { useSession } from "../../../auth/session.js";
 import { useToast } from "../../../shell/Toast.js";
@@ -65,14 +65,19 @@ function CyberbizUploadForm({ kind, kinds, onKindChange, sourceField }: {
   const inputRef = useRef<HTMLInputElement>(null);
   const [scopeId, setScopeId] = useState("");
   const [file, setFile] = useState<File | null>(null);
-  const [parsed, setParsed] = useState<ParsedCyberbizUpload | null>(null);
+  const [parsedFile, setParsed] = useState<(ParsedCyberbizUpload & { scopeId: string }) | null>(null);
   const [parsing, setParsing] = useState(false);
   const [error, setError] = useState("");
   const [completed, setCompleted] = useState<{ result: CyberbizUploadResult; preview: ReportUploadPreview; scopeName: string } | null>(null);
   const scopes = scopesQuery.data?.scopes ?? [];
-  const selectedScopeId = scopes.some((scope) => scope.id === scopeId) ? scopeId : scopes[0]?.id ?? "";
+  const selectedScopeId = scopeId ? scopes.find((scope) => scope.id === scopeId)?.id ?? "" : scopes[0]?.id ?? "";
+  const parsed = parsedFile?.scopeId === selectedScopeId ? parsedFile : null;
   const busy = parsing || importReport.isPending;
   const fileTooLarge = Boolean(file && file.size > 25 * 1024 * 1024);
+
+  useEffect(() => {
+    if (parsedFile && parsedFile.scopeId !== selectedScopeId) setParsed(null);
+  }, [parsedFile, selectedScopeId]);
 
   function resetPreview() {
     setParsed(null);
@@ -86,8 +91,10 @@ function CyberbizUploadForm({ kind, kinds, onKindChange, sourceField }: {
     if (!parsed) {
       setError("");
       setParsing(true);
+      // 選項背景更新時不可偷偷改投另一家店；即使預設店別也要在解析開始時固定下來。
+      setScopeId(selectedScopeId);
       try {
-        setParsed(await parseCyberbizUpload(file, kind));
+        setParsed({ ...await parseCyberbizUpload(file, kind), scopeId: selectedScopeId });
       } catch (failure) {
         setError(failure instanceof Error ? failure.message : "無法解析這份 CYBERBIZ 報表。");
       } finally {

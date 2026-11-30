@@ -23,6 +23,7 @@ export async function parseCyberbizUpload(file: { name: string; size: number; ar
   const cells: CyberbizUploadSheet["cells"] = [];
   for (const [key, cell] of Object.entries(worksheet)) {
     if (!/^[A-Z][1-9]\d*$/u.test(key)) continue;
+    if ((cell as XLSX.CellObject).t === "e") throw new Error(`報表 ${key} 含有 Excel 錯誤，請修正後重新上傳。`);
     const value: unknown = (cell as XLSX.CellObject).v;
     if (typeof value === "string" || typeof value === "number") cells.push([key, value]);
   }
