@@ -11,6 +11,9 @@ const mocks = vi.hoisted(() => ({
   toast: vi.fn(),
   pending: false,
   scopeKind: "",
+  latestRequestId: null as string | null,
+  job: null as any,
+  statusRequestId: null as string | null,
   scopes: [{ id: "store-a", name: "甲店" }, { id: "store-b", name: "乙店" }],
 }));
 vi.mock("../../../auth/session.js", () => ({ useSession: () => ({ permissions: mocks.permissions }) }));
@@ -19,7 +22,11 @@ vi.mock("../../../shell/usePageTitle.js", () => ({ usePageTitle: () => undefined
 vi.mock("../api.js", () => ({
   useCyberbizUploadScopes: (kind: string) => {
     mocks.scopeKind = kind;
-    return { isPending: false, error: null, data: { scopes: mocks.scopes } };
+    return { isPending: false, error: null, data: { scopes: mocks.scopes, configured: true, latestRequestId: mocks.latestRequestId } };
+  },
+  useCyberbizUploadStatus: (_kind: string, requestId: string | null) => {
+    mocks.statusRequestId = requestId;
+    return { data: mocks.job, error: null };
   },
   useImportCyberbizUpload: () => ({ isPending: mocks.pending, error: null, mutate: mocks.mutate, reset: vi.fn() }),
 }));
@@ -41,6 +48,8 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   mocks.permissions = new Set(["tools:payout:run", "tools:cyberbiz-sales:run"]);
   mocks.pending = false;
+  mocks.latestRequestId = null;
+  mocks.job = null;
   mocks.scopes = [{ id: "store-a", name: "甲店" }, { id: "store-b", name: "乙店" }];
   mocks.parse.mockReset().mockResolvedValue(parsed);
   mocks.mutate.mockReset();
@@ -99,8 +108,8 @@ describe("上傳報表頁的 CYBERBIZ 入口", () => {
     expect(host.querySelector('input[type="file"]')).toBeNull();
   });
 
-  it("先解析預覽、不寫資料；確認才匯入所選店別且清空檔案", async () => {
-    mocks.mutate.mockImplementation((_input, options) => options.onSuccess({ kind: "payout", scopeId: "store-a", rowCount: 1 }));
+  it("先解析預覽；確認才送原始檔排隊，不提前宣稱已匯入",  async () => {
+    mocks.mutate.mockImplementation((_input, options) => options.onSuccess({ requestId: "cf-upload-test" }));
     await mount();
     await chooseFile();
     await submit();
@@ -109,9 +118,30 @@ describe("上傳報表頁的 CYBERBIZ 入口", () => {
     expect(host.textContent).toContain("確認匯入");
     expect(host.textContent).toContain("NT$300");
     await submit();
-    expect(mocks.mutate).toHaveBeenCalledWith({ scopeId: "store-a", sourceFileName: "payout.xlsx", ...parsed.sheet }, expect.any(Object));
-    expect(host.textContent).toContain("甲店已匯入 1 筆每日出金資料");
+    expect(mocks.mutate).toHaveBeenCalledWith({ scopeId: "store-a", file: expect.objectContaining({ name: "payout.xlsx" }), start: "2026-07-01", end: "2026-07-31" }, expect.any(Object));
+    expect(mocks.statusRequestId).toBe("cf-upload-test");
+    expect(mocks.toast).toHaveBeenCalledWith(expect.stringContaining("背景處理"));
+    expect(host.textContent).not.toContain("已匯入 1 筆");
     expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+  });
+
+  it("重開頁後恢復工作狀態、Drive 連結與未對應 SKU", async () => {
+    mocks.latestRequestId = "cf-upload-previous";
+    mocks.job = { runs: [{ status: "completed", conclusion: "failure", error: "仍有未對應 SKU" }], steps: [{ name: "公式驗算", status: "completed", conclusion: "success" }], result: { stores: [{ sheetUrl: "https://drive.google.com/file/d/result/view", skippedSkus: ["UNKNOWN"] }] } };
+    await mount();
+    expect(mocks.statusRequestId).toBe("cf-upload-previous");
+    expect(host.textContent).toContain("仍有未對應 SKU");
+    expect(host.textContent).toContain("公式驗算");
+    expect(host.textContent).toContain("UNKNOWN");
+    expect(host.querySelector('a[href="https://drive.google.com/file/d/result/view"]')).not.toBeNull();
+  });
+
+  it("自訂區間只存 Drive 的提醒會在確認前顯示", async () => {
+    mocks.parse.mockResolvedValueOnce({ ...parsed, preview: { ...parsed.preview, coverageStart: "2026-07-02" } });
+    await mount();
+    await chooseFile();
+    await submit();
+    expect(host.textContent).toContain("只會上傳 Drive，不會變更平台報表");
   });
 
   it("更換檔案、店別或報表類型都作廢舊預覽", async () => {

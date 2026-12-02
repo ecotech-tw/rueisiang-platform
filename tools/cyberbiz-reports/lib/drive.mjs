@@ -182,7 +182,7 @@ export async function firstSheetTitle(token, spreadsheetId) {
 export async function readColumn(token, spreadsheetId, { sheetTitle, range }) {
   const json = await api(
     token,
-    `${SHEETS_API}/${spreadsheetId}/values/${encodeURIComponent(`'${sheetTitle}'!${range}`)}`,
+    `${SHEETS_API}/${spreadsheetId}/values/${encodeURIComponent(`'${sheetTitle.replace(/'/g, "''")}'!${range}`)}?valueRenderOption=UNFORMATTED_VALUE`,
     { what: "讀取試算表欄位" },
   );
   return json.values ?? [];

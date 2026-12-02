@@ -2,8 +2,9 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { useSession } from "../../../auth/session.js";
 import { useToast } from "../../../shell/Toast.js";
-import { Alert, Button, DataTable, Field, FORM_ROW_SPACING, FormHint, FormRow, Input, Panel, ReportSummary, SelectField } from "../../../ui/index.js";
-import { useCyberbizUploadScopes, useImportCyberbizUpload, type CyberbizUploadResult } from "../api.js";
+import { Alert, Button, DataTable, Field, FORM_ROW_SPACING, FormHint, FormRow, Input, Panel, ReportSummary, SelectField, WorkflowRunPanel } from "../../../ui/index.js";
+import { useCyberbizUploadScopes, useCyberbizUploadStatus, useImportCyberbizUpload } from "../api.js";
+import { isWholeReportMonth } from "../../../../../../tools/cyberbiz-reports/lib/report-cells.mjs";
 import { parseCyberbizUpload, type CyberbizUploadKind, type ParsedCyberbizUpload, type ReportUploadPreview } from "./cyberbiz-upload-parser.js";
 
 function amount(value: number): string {
@@ -68,7 +69,13 @@ function CyberbizUploadForm({ kind, kinds, onKindChange, sourceField }: {
   const [parsedFile, setParsed] = useState<(ParsedCyberbizUpload & { scopeId: string }) | null>(null);
   const [parsing, setParsing] = useState(false);
   const [error, setError] = useState("");
-  const [completed, setCompleted] = useState<{ result: CyberbizUploadResult; preview: ReportUploadPreview; scopeName: string } | null>(null);
+  const [submittedRequestId, setSubmittedRequestId] = useState<string | null>(null);
+  const requestId = submittedRequestId ?? scopesQuery.data?.latestRequestId ?? null;
+  const statusQuery = useCyberbizUploadStatus(kind, requestId);
+  const latest = statusQuery.data?.runs[0];
+  const completed = latest?.status === "completed";
+  const stores = statusQuery.data?.result?.stores ?? [];
+  const monthly = parsedFile ? isWholeReportMonth({ start: parsedFile.preview.coverageStart, end: parsedFile.preview.coverageEnd }) : false;
   const scopes = scopesQuery.data?.scopes ?? [];
   const selectedScopeId = scopeId ? scopes.find((scope) => scope.id === scopeId)?.id ?? "" : scopes[0]?.id ?? "";
   const parsed = parsedFile?.scopeId === selectedScopeId ? parsedFile : null;
@@ -81,7 +88,6 @@ function CyberbizUploadForm({ kind, kinds, onKindChange, sourceField }: {
 
   function resetPreview() {
     setParsed(null);
-    setCompleted(null);
     setError("");
     importReport.reset();
   }
@@ -102,14 +108,13 @@ function CyberbizUploadForm({ kind, kinds, onKindChange, sourceField }: {
       }
       return;
     }
-    const scopeName = scopes.find((scope) => scope.id === selectedScopeId)?.name ?? "";
-    importReport.mutate({ scopeId: selectedScopeId, sourceFileName: file.name, ...parsed.sheet }, {
+    importReport.mutate({ scopeId: selectedScopeId, file, start: parsed.preview.coverageStart, end: parsed.preview.coverageEnd }, {
       onSuccess: (result) => {
-        setCompleted({ result, preview: parsed.preview, scopeName });
+        setSubmittedRequestId(result.requestId);
         setParsed(null);
         setFile(null);
         if (inputRef.current) inputRef.current.value = "";
-        toast.show(`CYBERBIZ ${kind === "payout" ? "出金" : "商品銷售"}報表已匯入`);
+        toast.show("報表已排入背景處理，可關閉頁面後回來查看進度。");
       },
     });
   }
@@ -133,31 +138,33 @@ function CyberbizUploadForm({ kind, kinds, onKindChange, sourceField }: {
         </Field>
         <Button className="shrink-0" type="submit" size="lg" icon={parsed ? "download" : "analytics"}
           loading={busy} loadingLabel={parsing ? "解析中…" : "匯入中…"}
-          disabled={!selectedScopeId || !file || fileTooLarge || busy}>
+          disabled={!selectedScopeId || !file || fileTooLarge || busy || scopesQuery.data?.configured === false}>
           {parsed ? "確認匯入" : "解析並預覽"}
         </Button>
       </FormRow>
       <div className="mt-4 flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto">
-        <FormHint>請確認檔案屬於所選店別；報表內容無法驗證店名。此入口只匯入平台資料，不會上傳或修改 Drive 原始檔。</FormHint>
+        <FormHint>請確認檔案屬於所選店別；報表內容無法驗證店名。原始 XLSX 由背景工作驗證後上傳 Drive，出金表會補上對帳欄位與公式並驗算；完整月份才匯入平台，平台數值沿用逐列四捨五入；自訂區間只存 Drive。出金同名月報另存新版本，不覆蓋人工對帳內容。</FormHint>
+        {scopesQuery.data?.configured === false ? <Alert tone="warning">報表背景執行環境或 Google Drive 憑證尚未設定，請聯絡管理者。</Alert> : null}
         {fileTooLarge ? <Alert tone="danger">檔案不能超過 25 MB。</Alert> : null}
         {error ? <Alert tone="danger">{error}</Alert> : null}
         {importReport.error ? <Alert tone="danger">{importReport.error.message}</Alert> : null}
         {parsed ? (
           <>
             <strong>匯入預覽：{scopes.find((scope) => scope.id === selectedScopeId)?.name}</strong>
-            <Alert tone="warning">{kind === "sales"
+            <Alert tone="warning">{!monthly ? "此檔不是單一完整月份，只會上傳 Drive，不會變更平台報表。" : kind === "sales"
               ? "確認後會取代此店此月份的系統匯入資料。未對應 SKU 不會納入銷售統計；人工修訂資料仍優先。"
               : "確認後會更新檔案所列日期的出金金額，不會重複累加；人工修訂資料仍優先。"}</Alert>
+            {parsed.preview.kind === "sales" && parsed.preview.skippedRows?.length ? <Alert tone="warning">有 {parsed.preview.skippedRows.length} 列缺少 SKU；原檔仍會保存，其餘資料會繼續處理，但本次工作將標示未完成，需補正後重傳。</Alert> : null}
             <UploadPreview preview={parsed.preview} />
           </>
         ) : null}
-        {completed ? (
-          <>
-            <Alert tone="success">{completed.scopeName}已匯入 {completed.result.rowCount} 筆{kind === "payout" ? "每日出金" : "商品銷售"}資料。{completed.result.salesTotals ? `已對應商品銷售額：${amount(completed.result.salesTotals.salesAmount)}。` : ""}</Alert>
-            {completed.result.skippedSkus?.length ? <Alert tone="warning">以下 SKU 尚未對應，未納入銷售統計：{completed.result.skippedSkus.join("、")}。請到 <Link className="link" to="/items/sku-mappings">SKU 對應</Link> 完成設定後重新匯入。</Alert> : null}
-            <UploadPreview preview={completed.preview} />
-          </>
-        ) : null}
+        {statusQuery.error ? <Alert tone="danger">{statusQuery.error.message}</Alert> : null}
+        {requestId ? <WorkflowRunPanel tracking={!completed} latest={latest} steps={statusQuery.data?.steps ?? []} successLabel="處理完成" artifactNote="原始報表保存在 Drive；櫃位 POS 與備註仍由人工填寫。" /> : null}
+        {stores.map((store, index) => <div key={index} className="flex flex-col gap-2">
+          {store.sheetUrl && /^https:\/\/(drive|docs)\.google\.com\//.test(store.sheetUrl) ? <a className="link" href={store.sheetUrl} target="_blank" rel="noopener noreferrer">開啟 Drive 報表</a> : null}
+          {store.note ? <Alert tone="info">{store.note}</Alert> : null}
+          {store.skippedSkus?.length ? <Alert tone="warning">以下 SKU 尚未對應，未納入銷售統計：{store.skippedSkus.join("、")}。請到 <Link className="link" to="/items/sku-mappings">SKU 對應</Link> 完成設定後重新上傳。</Alert> : null}
+        </div>)}
       </div>
     </Panel>
   );

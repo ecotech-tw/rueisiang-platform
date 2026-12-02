@@ -8,10 +8,8 @@
  */
 import path from "node:path";
 import fs from "node:fs/promises";
-import {
-  accessToken,
-  uploadXlsx,
-} from "../lib/drive.mjs";
+import { accessToken } from "../lib/drive.mjs";
+import { finishDownloadedReport } from "../lib/finish-report.mjs";
 import {
   dateRange,
   ensureDir,
@@ -28,15 +26,12 @@ import {
   salesFilename,
   parseStoresInput,
   selectStores,
-  storeScopeId,
   skillPath,
 } from "../lib/common.mjs";
 import { newPage, openBrowser, screenshot } from "../lib/browser.mjs";
 import { exportSalesReport, listStores, login, loginOptions, resolveStore } from "../lib/cyberbiz.mjs";
 import { downloadAttachment, whoAmI } from "../lib/gmail-api.mjs";
-import { parseSalesReport } from "./parser.mjs";
 import { writeMarkdown, terminalSummary } from "../lib/report.mjs";
-import { ingestCyberbizReport } from "../lib/report-ingest.mjs";
 
 function parseArgs(argv) {
   const args = { stores: [] };
@@ -63,29 +58,6 @@ function help() {
   ].join("\n"));
 }
 
-function monthlyRows(document) {
-  return document.rows.map((row) => ({
-    reportMonth: document.reportMonth,
-    sku: row.sku,
-    productName: row.productName,
-    category: row.category,
-    grossQuantity: Math.round(row.grossQuantity),
-    returnQuantity: Math.round(row.returnQuantity),
-    netQuantity: Math.round(row.netQuantity),
-    salesAmount: Math.round(row.salesAmount),
-  }));
-}
-
-function partialReportError(document) {
-  const details = document.skippedRows.map((row) => (
-    `第 ${row.row} 列（銷售 ${row.grossQuantity.toLocaleString("zh-TW")}、退回 ${row.returnQuantity.toLocaleString("zh-TW")}、淨 ${row.netQuantity.toLocaleString("zh-TW")}、售額 ${row.salesAmount.toLocaleString("zh-TW")}）`
-  )).join("、");
-  return {
-    code: "PARTIAL_REPORT",
-    message: `已略過 ${document.skippedRows.length} 筆缺少 SKU 的資料列：${details}；其餘 ${document.rows.length} 筆可識別商品仍已處理，請人工補正原始報表。`,
-  };
-}
-
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) return help();
@@ -100,7 +72,6 @@ async function main() {
   const env = await loadEnv();
   requireEnv(env, ["CYBERBIZ_USERNAME", "CYBERBIZ_PASSWORD"]);
   const range = args.start ? dateRange(args.start, args.end) : args.month ? monthRange(args.month) : previousMonth();
-  const monthly = range.label === range.start.slice(0, 7) && range.end === monthRange(range.label).end;
   const ingestConfig = !args.skipUpload
     ? reportIngestConfig(env)
     : { enabled: false, missing: [], apiUrl: reportIngestConfig(env).apiUrl };
@@ -143,7 +114,7 @@ async function main() {
     }
 
     for (const store of wanted) {
-      const result = { store: store.name, steps: {}, done: false, status: "running" };
+      const result = { kind: "sales", store: store.name, steps: {}, done: false, status: "running" };
       run.stores.push(result);
       try {
         const storeBase = await resolveStore(page, { origin: config.cyberbizOrigin, storeName: store.name });
@@ -162,78 +133,7 @@ async function main() {
           notBefore: submittedAt,
         });
         result.steps.fetch = "ok";
-        const document = range.start.slice(0, 7) === range.end.slice(0, 7)
-          ? await parseSalesReport(localPath, {
-            scopeType: "store",
-            scopeId: storeScopeId(store),
-            scopeName: store.name,
-            reportMonth: range.start.slice(0, 7),
-            start: range.start,
-            end: range.end,
-            allowEmpty: true,
-          })
-          : null;
-        result.steps.verify = "ok";
-        if (document) {
-          result.total = document.totals;
-          result.rows = document.rows.length;
-        }
-
-        if (token) {
-          const uploaded = await uploadXlsx(token, { filePath: localPath, name: path.basename(localPath), folderId: store.driveFolderId });
-          result.steps.upload = "ok";
-          result.sheetUrl = uploaded.webViewLink;
-        } else {
-          result.steps.upload = "skip";
-        }
-
-        if (monthly && ingestConfig.enabled) {
-          if (!document) throw new Error("完整月份沒有取得可匯入的商品銷售報表。");
-          const ingested = await ingestCyberbizReport({
-            apiUrl: ingestConfig.apiUrl,
-            ingestToken: env.CYBERBIZ_REPORT_INGEST_TOKEN,
-            kind: "sales",
-            scopeId: storeScopeId(store),
-            scopeName: store.name,
-            reportMonth: document.reportMonth,
-            rows: monthlyRows(document),
-          });
-          /*
-           * 對不到對應的 SKU 是略過而不是整份失敗，所以這裡要把它們講出來。
-           * 不講的話那些營收會安靜地少掉，而且沒有人知道要回來補對應。
-           */
-          result.rows = ingested?.salesRowCount ?? 0;
-          const skipped = ingested?.skippedSkus ?? [];
-          if (skipped.length) {
-            result.steps.ingest = "partial";
-            result.skippedSkus = skipped;
-            result.note = `略過 ${skipped.length} 個未對應 SKU：${skipped.join("、")}`;
-          } else {
-            result.steps.ingest = "ok";
-          }
-        } else {
-          result.steps.ingest = "skip";
-          result.note = !monthly
-            ? "自訂區間只上傳 Drive，未匯入 D1"
-            : args.skipUpload
-              ? "--skip-upload，未匯入 D1"
-              : `未匯入 D1（缺少：${ingestConfig.missing.join("、")}）`;
-        }
-        if (document?.skippedRows?.length) {
-          result.error = partialReportError(document);
-          result.status = "partial";
-          result.done = false;
-        } else if (result.skippedSkus?.length) {
-          /*
-           * 略過的 SKU 代表少掉的營收，跟報表本身有跳過的列一樣要標成 partial。
-           * 標成 done 的話唯一的訊號只剩摘要裡的一行字，沒有人會回來補對應。
-           */
-          result.status = "partial";
-          result.done = false;
-        } else {
-          result.status = "done";
-          result.done = true;
-        }
+        await finishDownloadedReport({ kind: "sales", filePath: localPath, store, range, config, env, skipUpload: args.skipUpload, result });
       } catch (error) {
         result.status = "failed";
         const step = ["export", "fetch", "verify", "upload", "ingest"].find((key) => !result.steps[key]);

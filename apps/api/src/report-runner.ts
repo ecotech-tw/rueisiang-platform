@@ -12,6 +12,15 @@ export interface CyberbizRunnerStore {
 
 export type CyberbizRunnerPayload =
   | {
+    kind: "cyberbiz-upload";
+    reportKind: "payout" | "sales";
+    requestId: string;
+    start: string;
+    end: string;
+    sourceUrl: string;
+    store: CyberbizRunnerStore;
+  }
+  | {
     kind: "cyberbiz-payout" | "cyberbiz-sales";
     requestId: string;
     start: string;
@@ -35,6 +44,10 @@ export interface ReportRunnerJob {
       done: boolean;
       steps?: Record<string, string>;
       error?: { code?: string; message?: string };
+      sheetUrl?: string;
+      note?: string;
+      skippedSkus?: string[];
+      rows?: number;
     }>;
     salesRows?: number;
     payoutRows?: number;
@@ -123,6 +136,7 @@ const STEP_LABELS: Record<string, string> = {
   verify: "驗證",
   columns: "加欄位",
   upload: "上傳 Drive",
+  formula: "公式驗算",
   ingest: "匯入 D1",
 };
 

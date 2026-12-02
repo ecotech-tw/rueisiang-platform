@@ -270,13 +270,26 @@ scope ID 與 Drive 設定放進 `stores_json`，runner 以這次執行的輸入�
 ### CYBERBIZ 手動上傳
 
 「上傳報表」頁也接受 CYBERBIZ 的原始 XLSX 出金表與商品銷售總表；出金與銷售分別沿用
-`tools:payout:run`、`tools:cyberbiz-sales:run` 權限，不依賴 runner 或外部登入憑證。
-解析規則由瀏覽器與自動 driver 共用，API 寫入前會重新驗證儲存格。上傳只更新平台報表，
-不保存原始檔、不補 Drive 公式，也不修改 Drive 檔案；店別由同仁確認，原始內容不能驗證店名。
+`tools:payout:run`、`tools:cyberbiz-sales:run` 權限，跳過 CYBERBIZ 自動登入與寄信取檔。
+預覽後將原始 XLSX 存入 R2 暫存，由共用 ReportRunner 背景佇列重新解析，取檔後與自動 driver
+共用同一條流程：出金補 H～L 對帳欄位與陣列公式、以 XLSX 上傳 Drive、暫存轉檔驗算總計，
+最後才匯入 D1；商品銷售保留原始 XLSX，不增加出金欄位。Google 原生試算表只用於暫存驗算，
+不取代正式 XLSX。店別由同仁確認，原始內容不能驗證店名。
 
-出金按關帳日期加總收入金額，重傳更新同日資料、不累加；銷售只接受單一完整月份，
-沿用既有 SKU 對應並取代該店該月的系統匯入資料。人工修訂仍優先，未對應 SKU 會回報待處理。
-手動上傳留在共用執行紀錄，不會被自動下載頁誤認為要追蹤的 runner 工作。
+只有單一完整月份才更新 D1；自訂區間（含跨月）只保存 Drive，不改動月報。出金按關帳日期
+加總收入金額，重傳更新同日資料、不累加；銷售沿用 SKU 對應並取代該店該月的系統匯入資料，
+人工修訂仍優先。來源小數保留供預覽與公式驗算，D1 沿用逐列四捨五入。缺 SKU 或未對應 SKU
+會保留原檔並標示未完成，其餘可識別資料仍處理。
+出金同名整月檔另存版本、自訂區間同名檔跳過；銷售每次新增原檔，都不覆寫人工對帳檔。
+
+送出後可關閉頁面，回來會接續最近一次手動上傳的狀態；Drive 連結、略過原因與錯誤會出現在
+執行面板與持久化摘要，手動工作不會被自動下載頁誤認為 GitHub workflow。
+此入口需要 R2、ReportRunner、報表專用 Google Drive OAuth 與 D1 ingest token，不需要
+CYBERBIZ 登入或 Gmail 憑證，也不受自動下載的 `CYBERBIZ_REPORT_RUNNER_MODE` 選擇影響。
+暫存來源在工作結束後清理；Runner 的清理 POST 失敗時，由 DO 直接刪除 R2 並重試，不靠
+`expiresAt` 中繼資料當作自動到期刪除。
+部署需更新 Worker 與 Runner image；以核准的店別／月份驗證 Drive 檔案、公式總計、D1 與重新開頁
+進度後才視為上線。回滾時回復 Worker 與 image；已上傳的版本檔與 D1 資料不會自動刪除。
 
 ### 需要哪些 secret
 

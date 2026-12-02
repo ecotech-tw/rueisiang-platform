@@ -27,24 +27,16 @@ import {
   requireEnv,
   parseStoresInput,
   selectStores,
-  storeScopeId,
   skillPath,
   writeRunnerFailureResult,
 } from "../lib/common.mjs";
 import { newPage, openBrowser, screenshot } from "../lib/browser.mjs";
 import { exportPayoutReport, listStores, login, loginOptions, resolveStore } from "../lib/cyberbiz.mjs";
 import { downloadAttachment, whoAmI } from "../lib/gmail-api.mjs";
-import { parsePayoutReport, verifyPayoutFile } from "./parser.mjs";
-import { addPayoutColumns } from "./columns.mjs";
-import {
-  accessToken,
-  findByName,
-  getFile,
-  uploadXlsx,
-  verifyFormulaByTempCopy,
-} from "../lib/drive.mjs";
+import { accessToken, getFile } from "../lib/drive.mjs";
+import { finishDownloadedReport } from "../lib/finish-report.mjs";
 import { terminalSummary, writeMarkdown } from "../lib/report.mjs";
-import { ingestCyberbizReport, payoutIngestRows } from "../lib/report-ingest.mjs";
+
 
 function parseArgs(argv) {
   const args = { stores: [] };
@@ -95,7 +87,6 @@ async function main() {
     : args.month
       ? monthRange(args.month)
       : previousMonth();
-  const monthly = range.label === range.start.slice(0, 7) && range.end === monthRange(range.label).end;
   const ingestConfig = !args.skipUpload
     ? reportIngestConfig(env)
     : { enabled: false, missing: [], apiUrl: reportIngestConfig(env).apiUrl };
@@ -175,7 +166,7 @@ async function main() {
     }
 
     for (const store of wanted) {
-      const result = { store: store.name, steps: {}, done: false };
+      const result = { kind: "payout", store: store.name, steps: {}, done: false };
       run.stores.push(result);
       log(`\n── ${store.name} ──`);
       try {
@@ -203,103 +194,9 @@ async function main() {
         result.file = localPath;
         log(`  已取檔：${path.basename(localPath)}`);
 
-        const verified = await verifyPayoutFile(localPath, {
-          start: range.start,
-          end: range.end,
-          firstDataRow: config.firstDataRow,
-        });
-        result.steps.verify = "ok";
-        result.total = verified.total;
-        result.rows = verified.rows;
-        log(`  驗證通過：${verified.rows} 列，出金合計 ${verified.total.toLocaleString("zh-TW")}`);
-
-        // 欄位直接寫進 xlsx（維持與 Drive 上既有檔案相同的格式）
-        const injected = await addPayoutColumns(localPath, {
-          columns: config.columns,
-          headerRow: config.headerRow,
-          firstDataRow: config.firstDataRow,
-        });
-        result.steps.columns = "ok";
-        log(
-          `  已寫入 ${injected.headers.join("/")} 欄，公式：` +
-            `${injected.formulas.map((item) => item.ref).join("、")}（資料到第 ${injected.lastRow} 列）`,
-        );
-
-        if (args.skipUpload) {
-          result.steps.upload = "skip";
-          result.done = true;
-          result.note = "--skip-upload";
-          continue;
-        }
-
-        const fileName = path.basename(localPath);
-        const existing = await findByName(token, {
-          parentId: store.driveFolderId,
-          name: fileName,
-        });
-        // 自訂區間沿用原本的保守行為，避免洗掉同仁已填的人工欄位；整月重跑則上傳新版本。
-        if (existing && !monthly) {
-          result.steps.upload = "skip";
-          result.sheetUrl = existing.webViewLink;
-          result.note = "Drive 已有同名檔案，未覆寫";
-          result.done = true;
-          log("  Drive 已有同名檔案，跳過上傳。");
-          continue;
-        }
-
-        const uploadName = existing && monthly
-          ? `${fileName.replace(/\.xlsx$/i, "")}-v${Date.now()}.xlsx`
-          : fileName;
-        const uploaded = await uploadXlsx(token, {
-          filePath: localPath,
-          name: uploadName,
-          folderId: store.driveFolderId,
-        });
-        result.steps.upload = "ok";
-        result.sheetUrl = uploaded.webViewLink;
-        result.drive = { driveFileId: uploaded.id, driveUrl: uploaded.webViewLink };
-        log(`  已上傳到「${store.driveFolderName ?? store.name}」：${uploadName}`);
-
-        const check = await verifyFormulaByTempCopy(token, uploaded.id, {
-          firstDataRow: config.firstDataRow,
-        });
-        if (!check.count) {
-          throw Object.assign(new Error("H 欄公式沒有算出任何值。"), {
-            code: "FORMULA_NOT_EVALUATED",
-          });
-        }
-        result.formulaValues = check.count;
-        if (monthly && ingestConfig.enabled) {
-          const parsed = await parsePayoutReport(localPath, {
-            scopeType: "store",
-            scopeId: storeScopeId(store),
-            scopeName: store.name,
-            start: range.start,
-            end: range.end,
-            firstDataRow: config.firstDataRow,
-          });
-          const ingested = await ingestCyberbizReport({
-            apiUrl: ingestConfig.apiUrl,
-            ingestToken: env.CYBERBIZ_REPORT_INGEST_TOKEN,
-            kind: "payout",
-            scopeId: storeScopeId(store),
-            scopeName: store.name,
-            rows: payoutIngestRows(parsed.rows),
-          });
-          result.rows = ingested?.payoutRowCount ?? parsed.rows.length;
-          result.steps.ingest = "ok";
-        } else {
-          result.steps.ingest = "skip";
-          result.note = !monthly
-            ? "自訂區間只上傳 Drive，未匯入 D1"
-            : args.skipUpload
-              ? "--skip-upload，未匯入 D1"
-              : `未匯入 D1（缺少：${ingestConfig.missing.join("、")}）`;
-        }
-        result.done = true;
-        log(`  公式驗證通過：H 欄算出 ${check.count} 個值（前幾筆 ${check.sample.join("、")}）。`);
+        await finishDownloadedReport({ kind: "payout", filePath: localPath, store, range, config, env, skipUpload: args.skipUpload, result });
       } catch (error) {
-        const step = ["export", "fetch", "verify", "columns", "upload", "ingest"].find(
+        const step = ["export", "fetch", "verify", "columns", "upload", "formula", "ingest"].find(
           (key) => !result.steps[key],
         );
         if (step) result.steps[step] = "fail";

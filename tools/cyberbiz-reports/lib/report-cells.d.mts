@@ -21,6 +21,7 @@ export interface SalesUploadPreview extends ReportCoverage {
   kind: "sales";
   reportMonth: string;
   rows: ReportSalesRow[];
+  skippedRows: ({ row: number; reason: string } & ReportSalesTotals)[];
   totals: ReportSalesTotals;
 }
 export interface PayoutUploadPreview extends ReportCoverage {

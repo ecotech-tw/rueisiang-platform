@@ -60,6 +60,7 @@ export class ReportRunner extends Container<Env> {
       new URL(env.SHOPEE_SOURCE_BASE_URL ?? env.PUBLIC_APP_URL ?? "https://platform.rueisiang.com").hostname,
       "oauth2.googleapis.com",
       "www.googleapis.com",
+      "sheets.googleapis.com",
       "gmail.googleapis.com",
       "drive.google.com",
       "challenges.cloudflare.com",
@@ -354,8 +355,9 @@ export class ReportRunner extends Container<Env> {
   private async finishTerminalJob(requestId: string, job: RunnerJob): Promise<void> {
     const stored = { ...job, requestId, updatedAtMs: Date.now() };
     await this.durableState.storage.put(`${JOB_PREFIX}${requestId}`, stored);
-    if (stored.status === "failed") await this.cleanupQueuedSource(requestId);
     try {
+      const manualUpload = stored.kind === "cyberbiz-upload";
+      if (stored.status === "failed" || manualUpload) await this.cleanupQueuedSource(requestId, manualUpload);
       if (stored.kind !== "cyberbiz-login-probe") await this.persistTerminal(requestId, stored);
     } catch (error) {
       const active = await this.durableState.storage.get<ActiveJob>(ACTIVE_JOB_KEY);
@@ -387,19 +389,21 @@ export class ReportRunner extends Container<Env> {
     await this.finishTerminalJob(requestId, failed);
   }
 
-  private async cleanupQueuedSource(requestId: string): Promise<void> {
+  private async cleanupQueuedSource(requestId: string, retryOnFailure = false): Promise<void> {
     const item = await this.durableState.storage.get<QueueItem>(`${QUEUE_PREFIX}${requestId}`);
     const sourceUrlValue = item?.payload.sourceUrl;
     if (!this.env.UPLOADS || typeof sourceUrlValue !== "string") return;
     try {
       const sourceUrl = new URL(sourceUrlValue);
-      const sourceId = /^\/api\/internal\/shopee-sales\/source\/([A-Za-z0-9-]{16,80})$/.exec(sourceUrl.pathname)?.[1];
+      const match = /^\/api\/internal\/(shopee-sales|cyberbiz-reports)\/source\/([A-Za-z0-9-]{16,80})$/.exec(sourceUrl.pathname);
       const token = sourceUrl.searchParams.get("token") ?? "";
-      if (sourceId === requestId && /^[A-Za-z0-9-]{16,80}$/.test(token)) {
-        await this.env.UPLOADS.delete(`shopee-sales/${sourceId}/${token}.xlsx`);
+      if (match?.[2] === requestId && /^[A-Za-z0-9-]{16,80}$/.test(token)) {
+        const prefix = match[1] === "cyberbiz-reports" ? "cyberbiz-upload" : "shopee-sales";
+        await this.env.UPLOADS.delete(`${prefix}/${requestId}/${token}.xlsx`);
       }
     } catch (error) {
       console.warn("report runner source cleanup failed", { errorName: error instanceof Error ? error.name : "unknown" });
+      if (retryOnFailure) throw error;
     }
   }
 
@@ -445,13 +449,14 @@ export class ReportRunner extends Container<Env> {
 
   private async persistTerminal(requestId: string, job: RunnerJob): Promise<void> {
     if (!this.env.DB) return;
-    const result = job.result as { salesRows?: number; payoutRows?: number } | null;
+    const result = job.result as { salesRows?: number; payoutRows?: number; reportMarkdown?: string } | null;
     await updateReportRun(createDatabase(this.env.DB), {
       requestId,
       status: job.status === "succeeded" ? "succeeded" : "failed",
       lastError: typeof job.error === "string" ? job.error : "",
       importedSalesRows: result?.salesRows,
       importedPayoutRows: result?.payoutRows,
+      ...(typeof result?.reportMarkdown === "string" ? { reportMarkdown: result.reportMarkdown } : {}),
     });
   }
 

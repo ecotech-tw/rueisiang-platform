@@ -49,8 +49,10 @@ describe("CYBERBIZ 手動上傳解析", () => {
     "2026-07-02 00:00:00 +0800 ~ 2026-07-31 23:59:59 +0800",
     "2026-07-01 00:00:00 +0800 ~ 2026-08-31 23:59:59 +0800",
     "2026-12-01 00:00:00 +0800 ~ 2027-01-31 23:59:59 +0800",
-  ])("不把非單一整月區間當作月報：%s", async (range) => {
-    await expect(parseCyberbizUpload(file(sales(range)), "sales")).rejects.toThrow("單一完整月份");
+  ])("自訂區間可預覽，後續僅上傳 Drive：%s", async (range) => {
+    const result = await parseCyberbizUpload(file(sales(range)), "sales");
+    expect(result.preview.coverageStart).toBe(range.slice(0, 10));
+    expect(result.preview.coverageEnd).toBe(range.split("~ ")[1]!.slice(0, 10));
   });
 
   it("接受閏年完整二月", async () => {
@@ -58,17 +60,17 @@ describe("CYBERBIZ 手動上傳解析", () => {
     expect(result.preview).toMatchObject({ reportMonth: "2028-02" });
   });
 
-  it("總計對不上或有缺 SKU 的商品時不產生可匯入預覽", async () => {
+  it("總計對不上拒絕解析；缺 SKU 明確標示，保留原檔與其餘商品",  async () => {
     const mismatch = sales();
     mismatch[3]![6] = 321;
     await expect(parseCyberbizUpload(file(mismatch), "sales")).rejects.toThrow("合計不一致");
     const missing = sales();
     missing[2]![1] = "";
-    await expect(parseCyberbizUpload(file(missing), "sales")).rejects.toThrow();
+    expect((await parseCyberbizUpload(file(missing), "sales")).preview).toMatchObject({ skippedRows: [{ row: 3 }], rows: [] });
     const partlyMissing = sales();
     partlyMissing.splice(3, 0, ["未知商品", "", "", 1, 0, 1, 10]);
     partlyMissing[4] = ["總計", "", "", 6, 1, 5, 330];
-    await expect(parseCyberbizUpload(file(partlyMissing), "sales")).rejects.toThrow("缺少 SKU");
+    expect((await parseCyberbizUpload(file(partlyMissing), "sales")).preview).toMatchObject({ skippedRows: [{ row: 4 }], rows: [{ sku: "SOAP-001" }] });
   });
 
   it("空檔、錯誤類型、錯誤表頭不會當成零元匯入", async () => {
@@ -86,11 +88,17 @@ describe("CYBERBIZ 手動上傳解析", () => {
       rows[2]![0] = date;
       await expect(parseCyberbizUpload(file(rows), "payout")).rejects.toThrow();
     }
-    for (const amount of [1.5, Number.MAX_SAFE_INTEGER, "不是金額"]) {
+    for (const amount of [Number.MAX_SAFE_INTEGER, "不是金額"]) {
       const rows = payout();
       rows[2]![4] = amount;
       await expect(parseCyberbizUpload(file(rows), "payout")).rejects.toThrow();
     }
+  });
+
+  it("來源小數保留在預覽與原始檔，D1 後續才逐列取整", async () => {
+    const rows = payout();
+    rows[2]![4] = 100.4;
+    expect((await parseCyberbizUpload(file(rows), "payout")).preview).toMatchObject({ total: 1200.4 });
   });
 
   it("保留 XLSX 儲存格型別，不把 Excel 錯誤碼當成金額", async () => {

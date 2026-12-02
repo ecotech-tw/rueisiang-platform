@@ -6,9 +6,14 @@ import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { HrMySchedule } from "./MySchedule.js";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
-it("顯示跨據點本人班表摘要與日期值班明細，且只有唯讀操作", async () => {
+it.each(["2026-06-15T04:00:00Z", "2026-12-02T04:00:00Z"])("顯示跨據點本人班表摘要與日期值班明細，且只有唯讀操作（%s）", async (now) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(now));
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const container = document.createElement("div");
@@ -24,7 +29,8 @@ it("顯示跨據點本人班表摘要與日期值班明細，且只有唯讀操�
     const weekday = new Date(`${date}T00:00:00Z`).getUTCDay();
     return { date, dayType: weekday === 0 || weekday === 6 ? "weekend" as const : "weekday" as const, name: "" };
   });
-  const weekendDate = calendar.find((day) => day.dayType === "weekend")!.date;
+  // 週末若有本人班別，排班底色優先；未排班的週末才應該是 canvas。
+  const weekendDate = calendar.find((day) => day.dayType === "weekend" && ![dateFor(5), dateFor(10)].includes(day.date))!.date;
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({
     periodKey,
     attendanceMode: "scheduled",
@@ -60,12 +66,12 @@ it("顯示跨據點本人班表摘要與日期值班明細，且只有唯讀操�
     expect(weekendButton?.className).toContain("bg-canvas");
     expect(weekendButton?.className).toContain("text-brand-dark");
     await act(async () => dateButton?.click());
-    expect(document.body.textContent).toContain("平日");
+    expect(document.body.textContent).toContain(calendar.find((day) => day.date === dateFor(5))!.dayType === "weekend" ? "週末" : "平日");
     expect(document.body.textContent).toContain("本人");
     expect(document.body.textContent).toContain("同事");
     expect([...container.querySelectorAll("button")].some((button) => /儲存|鎖定|編輯/.test(button.textContent ?? button.getAttribute("aria-label") ?? ""))).toBe(false);
-    await act(async () => root.unmount());
   } finally {
+    await act(async () => root.unmount());
     client.clear();
     container.remove();
   }

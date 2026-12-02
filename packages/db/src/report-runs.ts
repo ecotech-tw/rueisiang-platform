@@ -1,7 +1,7 @@
 import { eq, sql } from "drizzle-orm";
 import { toDbTimestamp } from "./db-timestamp.js";
 import type { Database } from "./client.js";
-import { reportRuns, type ReportRunStatus } from "./schema/reports.js";
+import { reportRunReports, reportRuns, type ReportRunStatus } from "./schema/reports.js";
 import { SHOP_REQUEST_PREFIX } from "./shop-report.js";
 
 /**
@@ -52,15 +52,31 @@ export async function updateReportRun(
     lastError?: string;
     importedSalesRows?: number;
     importedPayoutRows?: number;
+    reportMarkdown?: string;
   },
 ): Promise<void> {
-  await db.update(reportRuns).set({
+  const update = db.update(reportRuns).set({
     status: input.status,
     lastError: input.lastError?.slice(0, 2_000) ?? "",
     ...(input.importedSalesRows === undefined ? {} : { importedSalesRows: input.importedSalesRows }),
     ...(input.importedPayoutRows === undefined ? {} : { importedPayoutRows: input.importedPayoutRows }),
     updatedAt: toDbTimestamp(),
   }).where(eq(reportRuns.requestId, input.requestId));
+  if (input.reportMarkdown === undefined) {
+    await update;
+    return;
+  }
+  const [run] = await db.select({ id: reportRuns.id }).from(reportRuns).where(eq(reportRuns.requestId, input.requestId)).limit(1);
+  if (!run) return;
+  await db.batch([update, db.insert(reportRunReports).values({ reportRunId: run.id, reportMd: input.reportMarkdown })
+    .onConflictDoUpdate({ target: reportRunReports.reportRunId, set: { reportMd: input.reportMarkdown } })]);
+}
+
+export async function readReportRunOutcome(db: Database, requestId: string) {
+  const [run] = await db.select({ status: reportRuns.status, error: reportRuns.lastError, reportMarkdown: reportRunReports.reportMd })
+    .from(reportRuns).leftJoin(reportRunReports, eq(reportRunReports.reportRunId, reportRuns.id))
+    .where(eq(reportRuns.requestId, requestId)).limit(1);
+  return run ?? null;
 }
 
 /** 種類判斷。順序有意義：官網兩個旗標都是 1，要在銷售那條之前先認出來。 */

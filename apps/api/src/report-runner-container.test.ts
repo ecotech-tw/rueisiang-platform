@@ -429,6 +429,59 @@ describe("ReportRunner Durable Object", () => {
     expect(vi.mocked(updateReportRun)).toHaveBeenCalledTimes(3);
   });
 
+  it("手動上傳不注入登入憑證，摘要持久化且允許 Sheets 驗算", async () => {
+    const durable = fakeStorage();
+    let sent: Record<string, unknown> = {};
+    const requestId = "cf-upload-manual-123456";
+    const runner = new ReportRunner({ storage: durable.storage } as never, {
+      REPORT_RUNNER_TOKEN: RUNNER_TOKEN, DB: {}, CYBERBIZ_USERNAME: "不應傳入", CYBERBIZ_PASSWORD: "不應傳入",
+      containerFetch: async (request: Request) => {
+        sent = await request.json() as Record<string, unknown>;
+        return Response.json({ requestId, status: "succeeded", result: { payoutRows: 2, reportMarkdown: "Drive：原檔連結" } });
+      },
+    } as never);
+    expect((runner as unknown as { allowedHosts: string[] }).allowedHosts).toContain("sheets.googleapis.com");
+    await runner.fetch(runnerRequest("/jobs", "POST", { requestId, kind: "cyberbiz-upload" }, true));
+    await runner.processQueuedJobs();
+    expect(sent).not.toHaveProperty("credentials");
+    expect(updateReportRun).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ status: "succeeded", importedPayoutRows: 2, reportMarkdown: "Drive：原檔連結" }));
+  });
+
+  it("成功工作也直接清理 R2；清理失敗保留佇列資訊並排程重試", async () => {
+    const durable = fakeStorage();
+    const remove = vi.fn().mockRejectedValueOnce(new Error("R2 暫時無法刪除")).mockResolvedValue(undefined);
+    const requestId = "cf-upload-cleanup-123456";
+    const token = "source-token-123456789";
+    const runner = new ReportRunner({ storage: durable.storage } as never, {
+      REPORT_RUNNER_TOKEN: RUNNER_TOKEN, DB: {}, UPLOADS: { delete: remove },
+      containerFetch: async () => Response.json({ requestId, status: "succeeded", result: { payoutRows: 1, reportMarkdown: "Drive：已上傳" } }),
+    } as never);
+    await runner.fetch(runnerRequest("/jobs", "POST", { kind: "cyberbiz-upload", requestId, sourceUrl: `https://platform.rueisiang.com/api/internal/cyberbiz-reports/source/${requestId}?token=${token}` }, true));
+    await runner.processQueuedJobs();
+    expect(durable.values.has(`queue:${requestId}`)).toBe(true);
+    expect(durable.values.get(`job:${requestId}`)).toMatchObject({ status: "succeeded" });
+    expect(durable.alarmAt).not.toBeNull();
+    await runner.processQueuedJobs();
+    expect(remove).toHaveBeenCalledTimes(2);
+    expect(remove).toHaveBeenLastCalledWith(`cyberbiz-upload/${requestId}/${token}.xlsx`);
+    expect(durable.values.has(`queue:${requestId}`)).toBe(false);
+    expect(updateReportRun).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ status: "succeeded", reportMarkdown: "Drive：已上傳" }));
+  });
+
+  it("手動上傳排隊逾期也會清除正確的 R2 原始檔", async () => {
+    const durable = fakeStorage();
+    const remove = vi.fn().mockResolvedValue(undefined);
+    const runner = new ReportRunner({ storage: durable.storage } as never, { REPORT_RUNNER_TOKEN: RUNNER_TOKEN, UPLOADS: { delete: remove } } as never);
+    const requestId = "cf-upload-expired-123456";
+    const token = "source-token-123456789";
+    await runner.fetch(runnerRequest("/jobs", "POST", { kind: "cyberbiz-upload", requestId, sourceUrl: `https://platform.rueisiang.com/api/internal/cyberbiz-reports/source/${requestId}?token=${token}` }, true));
+    const queued = durable.values.get(`queue:${requestId}`) as { queuedAt: number; retryAt: number };
+    durable.values.set(`queue:${requestId}`, { ...queued, queuedAt: Date.now() - 25 * 60 * 60_000 });
+    await runner.processQueuedJobs();
+    expect(remove).toHaveBeenCalledWith(`cyberbiz-upload/${requestId}/${token}.xlsx`);
+    expect(durable.values.get(`job:${requestId}`)).toMatchObject({ status: "failed" });
+  });
+
   it("未知工作的狀態查詢不啟動 Container", async () => {
     const durable = fakeStorage();
     let containerCalls = 0;
