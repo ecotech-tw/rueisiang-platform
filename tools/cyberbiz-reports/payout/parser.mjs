@@ -9,6 +9,7 @@ import { parsePayoutCells } from "../lib/report-cells.mjs";
  */
 export async function readZipEntries(filePath) {
   const buffer = await fs.readFile(filePath);
+  if (buffer.length > 25 * 1024 * 1024) throw new Error("報表不能超過 25 MB。");
   // 找 End of Central Directory（簽章 0x06054b50），從尾端往前掃
   let eocd = -1;
   for (let i = buffer.length - 22; i >= 0 && i > buffer.length - 66000; i -= 1) {
@@ -20,6 +21,8 @@ export async function readZipEntries(filePath) {
   if (eocd < 0) throw new Error("不是有效的 xlsx（找不到 zip 目錄）。");
 
   const count = buffer.readUInt16LE(eocd + 10);
+  if (count > 1024) throw new Error("XLSX 的 ZIP 項目過多。");
+  let remaining = 64 * 1024 * 1024;
   let offset = buffer.readUInt32LE(eocd + 16);
   const entries = new Map();
 
@@ -37,7 +40,11 @@ export async function readZipEntries(filePath) {
     const localExtraLength = buffer.readUInt16LE(localOffset + 28);
     const dataStart = localOffset + 30 + localNameLength + localExtraLength;
     const raw = buffer.subarray(dataStart, dataStart + compressedSize);
-    entries.set(name, method === 0 ? raw : zlib.inflateRawSync(raw));
+    if (![0, 8].includes(method)) throw new Error("XLSX 使用不支援的壓縮格式。");
+    if (remaining <= 0 || raw.length > remaining) throw new Error("XLSX 解壓縮內容過大。");
+    const content = method === 0 ? raw : zlib.inflateRawSync(raw, { maxOutputLength: remaining });
+    remaining -= content.length;
+    entries.set(name, content);
 
     offset += 46 + nameLength + extraLength + commentLength;
   }
@@ -162,6 +169,8 @@ function readCells(xml, shared) {
     const ref = /r="([A-Z]+\d+)"/.exec(attrs)?.[1];
     if (!ref) continue;
     const type = /t="([^"]+)"/.exec(attrs)?.[1];
+    if (Number(/\d+$/.exec(ref)[0]) > 10_002) throw new Error("報表最多支援 10,000 列資料。");
+    if (type === "e") throw new Error(`報表 ${ref} 含有 Excel 錯誤，請修正後重新上傳。`);
     const rawValue = /<v>([\s\S]*?)<\/v>/.exec(inner)?.[1];
     const inlineText = [...inner.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)]
       .map((t) => t[1])

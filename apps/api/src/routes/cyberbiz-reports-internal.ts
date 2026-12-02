@@ -11,6 +11,7 @@ import { createCyberbizReportIngestor, CyberbizReportIngestError } from "../cybe
 import { forgetReportAnalytics } from "../report-cache.js";
 import { cacheClient } from "../upstash.js";
 import { sameSecret } from "../secret.js";
+import { cyberbizReportSource } from "./cyberbiz-report-source.js";
 
 const INGEST_TOKEN_HEADER = "x-cyberbiz-report-token";
 type StatementDailyPayout = Pick<NewReportPayoutDaily, "businessDate" | "payoutAmount">;
@@ -108,6 +109,7 @@ function statementInput(value: unknown): {
 }
 
 export const cyberbizReportsInternal = new Hono<AppEnv>()
+  .route("/", cyberbizReportSource)
   /**
    * 官網對帳單（管理中心 → 對帳中心）。
    *

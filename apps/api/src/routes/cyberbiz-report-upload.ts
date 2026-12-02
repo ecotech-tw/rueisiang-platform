@@ -1,31 +1,22 @@
-import { listPayoutStores } from "@rueisiang/db";
+import { findCyberbizReportRun, isValidReportDate, latestCyberbizUploadRun, listPayoutStores, recordCyberbizReportRun, readReportRunOutcome, updateReportRun } from "@rueisiang/db";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
-import { parseReportUpload, type ReportSheet } from "../../../../tools/cyberbiz-reports/lib/report-cells.mjs";
-import { createCyberbizReportIngestor, CyberbizReportIngestError } from "../cyberbiz-report-ingest.js";
+import { isWholeReportMonth } from "../../../../tools/cyberbiz-reports/lib/report-cells.mjs";
 import { type AppEnv } from "../env.js";
 import { requireAuth, requirePermission } from "../middleware/auth.js";
-import { body, requireString } from "../request.js";
-import { forgetReportAnalytics } from "../report-cache.js";
-import { cacheClient } from "../upstash.js";
+import { containerJobStatus, readContainerJob, submitContainerJob } from "../report-runner.js";
 
-function uploadSheet(input: Record<string, unknown>): ReportSheet {
-  if (!Number.isSafeInteger(input.maxRow) || Number(input.maxRow) < 3 || Number(input.maxRow) > 10_002
-    || !Array.isArray(input.cells) || !input.cells.length || input.cells.length > 260_052) {
-    throw new HTTPException(400, { message: "報表最多支援 10,000 列資料，請確認檔案格式。" });
-  }
-  const cells = new Map<string, string | number>();
-  for (const entry of input.cells) {
-    if (!Array.isArray(entry) || entry.length !== 2) throw new HTTPException(400, { message: "報表儲存格格式不正確。" });
-    const [key, value] = entry;
-    if (typeof key !== "string" || !/^[A-Z][1-9]\d{0,4}$/u.test(key)
-      || Number(key.slice(1)) > Number(input.maxRow) || cells.has(key)
-      || !(typeof value === "number" && Number.isFinite(value) || typeof value === "string" && value.length <= 2000)) {
-      throw new HTTPException(400, { message: "報表儲存格格式不正確。" });
-    }
-    cells.set(key, value);
-  }
-  return { cells, maxRow: Number(input.maxRow) };
+const MAX_BYTES = 25 * 1024 * 1024;
+
+function isFile(value: unknown): value is File {
+  return Boolean(value && typeof value === "object" && "name" in value && "stream" in value
+    && typeof value.name === "string" && typeof value.stream === "function");
+}
+
+function configured(env: AppEnv["Bindings"]): boolean {
+  return Boolean(env.REPORT_RUNNER && env.REPORT_RUNNER_TOKEN && env.UPLOADS
+    && env.GOOGLE_REPORTS_OAUTH_CLIENT_ID?.trim() && env.GOOGLE_REPORTS_OAUTH_CLIENT_SECRET?.trim() && env.GOOGLE_REPORTS_DRIVE_REFRESH_TOKEN?.trim());
 }
 
 export const cyberbizReportUpload = new Hono<AppEnv>()
@@ -36,42 +27,68 @@ export const cyberbizReportUpload = new Hono<AppEnv>()
     return requirePermission(kind === "payout" ? "tools:payout:run" : "tools:cyberbiz-sales:run")(c, next);
   })
   .get("/:kind/scopes", async (c) => {
-    const scopes = await listPayoutStores(c.get("db"), { enabledOnly: true });
-    return c.json({ scopes: scopes.map(({ id, name }) => ({ id, name })) });
+    const kind = c.req.param("kind") as "payout" | "sales";
+    const [scopes, latest] = await Promise.all([listPayoutStores(c.get("db"), { enabledOnly: true }), latestCyberbizUploadRun(c.get("db"), kind)]);
+    return c.json({ scopes: scopes.map(({ id, name }) => ({ id, name })), configured: configured(c.env), latestRequestId: latest?.requestId ?? null });
   })
-  .post("/:kind/import", async (c) => {
-    const input = await body(c);
-    const scopeId = requireString(input, "scopeId", "CYBERBIZ 店別");
-    const sourceFileName = requireString(input, "sourceFileName", "報表檔名");
-    if (!/\.xlsx$/iu.test(sourceFileName) || sourceFileName.length > 255) {
-      throw new HTTPException(400, { message: "請選擇 CYBERBIZ 匯出的 XLSX 報表。" });
-    }
+  .post("/:kind/import", bodyLimit({ maxSize: MAX_BYTES + 1024 * 1024, onError: () => { throw new HTTPException(413, { message: "檔案不能超過 25 MB。" }); } }), async (c) => {
+    if (!configured(c.env) || !c.env.UPLOADS) throw new HTTPException(503, { message: "報表背景執行環境或 Google Drive 憑證尚未設定。" });
+    const form = await c.req.formData();
+    const scopeId = form.get("scopeId");
     const scope = (await listPayoutStores(c.get("db"), { enabledOnly: true })).find((scope) => scope.id === scopeId);
     if (!scope) throw new HTTPException(400, { message: "請選擇啟用中的 CYBERBIZ 店別。" });
-    const sheet = uploadSheet(input);
-    let preview;
-    try {
-      // 不採信前端預覽；同一份解析規則在寫入前重新檢查區間、欄位、總計與安全整數。
-      preview = parseReportUpload(sheet, c.req.param("kind") as "payout" | "sales");
-    } catch (error) {
-      throw new HTTPException(400, { message: error instanceof Error ? error.message : "報表格式不正確。" });
+    if (!/^https:\/\/drive\.google\.com\/.*(?:folders\/|[?&]id=)[\w-]+/.test(scope.driveFolderUrl)) {
+      throw new HTTPException(400, { message: "請先在通路管理設定 Google Drive 資料夾。" });
     }
+    const file = form.get("file");
+    if (!isFile(file) || !/\.xlsx$/iu.test(file.name) || file.name.length > 255 || !file.size || file.size > MAX_BYTES) {
+      throw new HTTPException(400, { message: "請選擇非空白且不超過 25 MB 的 XLSX 報表。" });
+    }
+    const start = form.get("start");
+    const end = form.get("end");
+    if (typeof start !== "string" || typeof end !== "string" || !isValidReportDate(start) || !isValidReportDate(end) || start > end) {
+      throw new HTTPException(400, { message: "報表日期區間不正確，請重新解析。" });
+    }
+    const monthly = isWholeReportMonth({ start, end });
+    if (monthly && !c.env.CYBERBIZ_REPORT_INGEST_TOKEN?.trim()) throw new HTTPException(503, { message: "完整月份報表缺少 D1 匯入憑證，未執行 Drive 上傳。" });
+    const kind = c.req.param("kind") as "payout" | "sales";
+    const requestId = `cf-upload-${crypto.randomUUID()}`;
+    const token = crypto.randomUUID();
+    const key = `cyberbiz-upload/${requestId}/${token}.xlsx`;
+    const origin = (c.env.SHOPEE_SOURCE_BASE_URL || c.env.PUBLIC_APP_URL || new URL(c.req.url).origin).replace(/\/+$/, "");
     try {
-      const result = await createCyberbizReportIngestor(c.get("db")).ingest({
-        kind: preview.kind,
-        scopeType: "store",
-        scopeId: scope.id,
-        scopeName: scope.name,
-        rows: preview.rows,
-        ...(preview.kind === "sales" ? { reportMonth: preview.reportMonth } : {}),
-        sourceFileName,
-        requestId: `cyberbiz-upload:${crypto.randomUUID()}`,
-        actorEmail: c.get("user").email,
+      await c.env.UPLOADS.put(key, file.stream(), {
+        httpMetadata: { contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+        customMetadata: { filename: file.name, expiresAt: String(Date.now() + 25 * 60 * 60_000) },
       });
-      await forgetReportAnalytics(cacheClient(c.env));
-      return c.json(result, 201);
+      const user = c.get("user");
+      await recordCyberbizReportRun(c.get("db"), {
+        requestId, reportKind: kind, periodKind: monthly ? "month" : "custom", stores: [scope.name], scopeIds: [scope.id],
+        startDate: start, endDate: end, actor: { id: user.id, email: user.email },
+      });
+      await submitContainerJob(c.env, {
+        kind: "cyberbiz-upload", reportKind: kind, requestId, start, end,
+        sourceUrl: `${origin}/api/internal/cyberbiz-reports/source/${requestId}?token=${token}`,
+        store: { scopeId: scope.id, name: scope.externalName || scope.name, driveFolderUrl: scope.driveFolderUrl, driveFolderName: scope.driveFolderName },
+      });
     } catch (error) {
-      if (error instanceof CyberbizReportIngestError) throw new HTTPException(error.status, { message: error.message });
-      throw error;
+      await c.env.UPLOADS.delete(key);
+      await updateReportRun(c.get("db"), { requestId, status: "failed", lastError: error instanceof Error ? error.message : "無法啟動報表工作。" });
+      throw new HTTPException(502, { message: error instanceof Error ? error.message : "無法啟動報表工作。" });
     }
+    return c.json({ requestId }, 202);
+  })
+  .get("/:kind/status", async (c) => {
+    const requestId = c.req.query("requestId") ?? "";
+    if (!/^cf-upload-[A-Za-z0-9-]{16,80}$/.test(requestId)) throw new HTTPException(404, { message: "找不到這次上傳紀錄。" });
+    const run = await findCyberbizReportRun(c.get("db"), requestId);
+    if (!run || run.reportKind !== c.req.param("kind")) throw new HTTPException(404, { message: "找不到這次上傳紀錄。" });
+    const job = await readContainerJob(c.env, requestId);
+    if (!job) {
+      const saved = await readReportRunOutcome(c.get("db"), requestId);
+      if (saved && (saved.status === "succeeded" || saved.status === "failed")) {
+        return c.json({ ...containerJobStatus({ requestId, status: saved.status, error: saved.error, result: { reportMarkdown: saved.reportMarkdown ?? "" } }), result: null });
+      }
+    }
+    return c.json({ ...containerJobStatus(job, requestId), result: job?.result ?? null });
   });

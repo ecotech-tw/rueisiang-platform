@@ -212,6 +212,7 @@ export {
 export {
   findCyberbizReportRun,
   listCyberbizReportRuns,
+  latestCyberbizUploadRun,
   recordCyberbizReportRun,
   type CyberbizReportRun,
   type CyberbizReportRunKind,
@@ -457,6 +458,7 @@ export {
 export {
   REPORT_RUN_KINDS,
   listReportRuns,
+  readReportRunOutcome,
   updateReportRun,
   type ReportRunKind,
   type ReportRunListRow,

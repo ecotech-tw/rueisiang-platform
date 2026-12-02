@@ -441,29 +441,41 @@ export function useReportRuns(kind?: ReportRunKind) {
   });
 }
 
-export interface CyberbizUploadResult {
-  kind: CyberbizUploadKind;
-  scopeId: string;
-  rowCount: number;
-  skippedSkus?: string[];
-  salesTotals?: { grossQuantity: number; returnQuantity: number; netQuantity: number; salesAmount: number };
+export interface CyberbizUploadResult { requestId: string }
+
+export interface CyberbizUploadStatus {
+  runs: WorkflowRun[];
+  steps: WorkflowStep[];
+  result?: { stores?: { sheetUrl?: string; note?: string; skippedSkus?: string[] }[] } | null;
+}
+
+export function useCyberbizUploadStatus(kind: CyberbizUploadKind, requestId: string | null) {
+  return useQuery({
+    queryKey: ["tools", "cyberbiz-upload-status", kind, requestId],
+    queryFn: () => call<CyberbizUploadStatus>(`/api/tools/reports/cyberbiz/upload/${kind}/status?requestId=${encodeURIComponent(requestId ?? "")}`),
+    enabled: Boolean(requestId),
+    refetchInterval: (query) => query.state.data?.runs[0]?.status === "completed" ? false : 3000,
+  });
 }
 
 export function useCyberbizUploadScopes(kind: CyberbizUploadKind) {
   return useQuery({
     queryKey: ["tools", "reports", "cyberbiz-upload", kind, "scopes"],
-    queryFn: () => call<{ scopes: { id: string; name: string }[] }>(`/api/tools/reports/cyberbiz/upload/${kind}/scopes`),
+    queryFn: () => call<{ scopes: { id: string; name: string }[]; configured: boolean; latestRequestId: string | null }>(`/api/tools/reports/cyberbiz/upload/${kind}/scopes`),
   });
 }
 
 export function useImportCyberbizUpload(kind: CyberbizUploadKind) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (input: { scopeId: string; sourceFileName: string; cells: [string, string | number][]; maxRow: number }) =>
-      call<CyberbizUploadResult>(`/api/tools/reports/cyberbiz/upload/${kind}/import`, {
-        method: "POST",
-        body: JSON.stringify(input),
-      }),
+    mutationFn: (input: { scopeId: string; file: File; start: string; end: string }) => {
+      const form = new FormData();
+      form.set("scopeId", input.scopeId);
+      form.set("file", input.file);
+      form.set("start", input.start);
+      form.set("end", input.end);
+      return call<CyberbizUploadResult>(`/api/tools/reports/cyberbiz/upload/${kind}/import`, { method: "POST", headers: {}, body: form });
+    },
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: ["tools"] });
       void client.invalidateQueries({ queryKey: ["reports"] });

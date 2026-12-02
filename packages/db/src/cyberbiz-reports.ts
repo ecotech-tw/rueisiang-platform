@@ -81,6 +81,7 @@ async function listTargetRuns(db: Database, reportKind?: CyberbizReportRunKind, 
       sql`${reportRuns.requestId} NOT LIKE 'target-import:%'`,
       // 手動上傳留在共用執行紀錄，不可被自動下載頁當成尚待追蹤的 runner 工作。
       sql`${reportRuns.requestId} NOT LIKE 'cyberbiz-upload:%'`,
+      sql`${reportRuns.requestId} NOT LIKE 'cf-upload-%'`,
       // 官網對帳單同時開 imports_sales 與 imports_payout，不排除的話門市的兩個
       // 執行頁都會把它列進「最近執行」。見 shop-report.ts 的檔頭。
       sql`${reportRuns.requestId} NOT LIKE ${`${SHOP_REQUEST_PREFIX}%`}`,
@@ -167,6 +168,14 @@ export async function listCyberbizReportRuns(
   limit = 20,
 ): Promise<CyberbizReportRun[]> {
   return listTargetRuns(db, reportKind, limit);
+}
+
+export async function latestCyberbizUploadRun(db: Database, kind: CyberbizReportRunKind): Promise<CyberbizReportRun | null> {
+  const [run] = await db.select().from(reportRuns).where(and(
+    sql`${reportRuns.requestId} LIKE 'cf-upload-%'`,
+    eq(kind === "sales" ? reportRuns.importsSales : reportRuns.importsPayout, 1),
+  )).orderBy(desc(reportRuns.createdAt), desc(sql`report_runs.rowid`)).limit(1);
+  return run ? asCyberbizReportRun(db, run) : null;
 }
 
 export async function findCyberbizReportRun(db: Database, requestId: string): Promise<CyberbizReportRun | null> {

@@ -154,23 +154,21 @@ export function parsePayoutCells({ cells, maxRow }, {
   };
 }
 
-/** 手動上傳只有明確、完整的資料才寫入；避免半份月報覆蓋自動匯入的完整快照。 */
+/** 月報與區間報表共用驗證；只有完整月份能進 D1，缺 SKU 的列保留為待處理訊號。 */
 export function parseReportUpload(sheet, kind) {
   const range = reportDateRange(sheet.cells.get("A1"));
   const options = { ...range, scopeId: "upload", scopeName: "" };
   const coverage = { coverageStart: range.start, coverageEnd: range.end };
-  const assertInteger = (value) => {
-    if (!Number.isSafeInteger(value)) throw new Error("報表的數量、金額與加總必須是安全整數。");
+  const assertNumber = (value) => {
+    if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER) throw new Error("報表的數量、金額與加總超出安全數值範圍。");
     return value;
   };
   if (kind === "sales") {
-    if (!isWholeReportMonth(range)) throw new Error("商品銷售報表必須是單一完整月份，請重新下載整月報表。");
-    const report = parseSalesCells(sheet, options);
-    if (report.skippedRows.length) throw new Error(`報表有 ${report.skippedRows.length} 列缺少 SKU，請補正後重新上傳。`);
-    for (const row of [...report.rows, report.totals]) {
-      for (const field of ["grossQuantity", "returnQuantity", "netQuantity", "salesAmount"]) assertInteger(row[field]);
+    const report = parseSalesCells(sheet, { ...options, allowEmpty: true });
+    for (const row of [...report.rows, ...report.skippedRows, report.totals]) {
+      for (const field of ["grossQuantity", "returnQuantity", "netQuantity", "salesAmount"]) assertNumber(row[field]);
     }
-    return { kind, ...coverage, reportMonth: report.reportMonth, rows: report.rows, totals: report.totals };
+    return { kind, ...coverage, reportMonth: report.reportMonth, rows: report.rows, skippedRows: report.skippedRows, totals: report.totals };
   }
   if (kind !== "payout") throw new Error("請選擇出金或商品銷售報表。");
   if (text(sheet.cells.get("E2")) !== "收入金額") throw new Error("出金表缺少「收入金額」欄位。");
@@ -184,8 +182,8 @@ export function parseReportUpload(sheet, kind) {
   for (const row of report.rows) {
     const parsed = new Date(`${row.date}T00:00:00Z`);
     if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== row.date) throw new Error(`出金日期不正確：${row.date}`);
-    amounts.set(row.date, assertInteger((amounts.get(row.date) ?? 0) + assertInteger(row.incomeAmount)));
+    amounts.set(row.date, assertNumber((amounts.get(row.date) ?? 0) + assertNumber(row.incomeAmount)));
   }
   const rows = [...amounts].sort(([a], [b]) => a.localeCompare(b)).map(([businessDate, payoutAmount]) => ({ businessDate, payoutAmount }));
-  return { kind, ...coverage, rows, total: assertInteger(rows.reduce((sum, row) => sum + row.payoutAmount, 0)) };
+  return { kind, ...coverage, rows, total: assertNumber(rows.reduce((sum, row) => sum + row.payoutAmount, 0)) };
 }

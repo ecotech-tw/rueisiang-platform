@@ -7,6 +7,7 @@ import { processShopeeWorkbook, previewFromSummary } from "../shopee-sales-repor
 import { loadConfig } from "../shopee-sales-report-export/lib/common.mjs";
 import { appendTail, cyberbizFailureMessage, pythonExceptionType, safeErrorMessage } from "./diagnostics.mjs";
 import { cyberbizLoginProbeValidationReason } from "./request-validation.mjs";
+import { processCyberbizUpload, validCyberbizUpload } from "./cyberbiz-upload.mjs";
 
 const PORT = 8080;
 const MAX_BODY_BYTES = 1_000_000;
@@ -79,6 +80,7 @@ function validRequest(value) {
     || typeof value.requestId !== "string" || !/^[A-Za-z0-9-]{16,80}$/.test(value.requestId)) return false;
   if (value.kind === "cyberbiz-payout" || value.kind === "cyberbiz-sales") return validCyberbizRequest(value);
   if (value.kind === "cyberbiz-login-probe") return validCyberbizLoginProbeRequest(value);
+  if (value.kind === "cyberbiz-upload") return validCyberbizUpload(value);
   return typeof value.sourceUrl === "string" && value.sourceUrl.startsWith("https://")
     && typeof value.start === "string" && typeof value.end === "string"
     && typeof value.scopeId === "string" && typeof value.scopeName === "string"
@@ -437,6 +439,7 @@ async function runCyberbizLoginProbe(payload, job) {
 
 async function processJob(payload, job, { previewOnly = false } = {}) {
   if (payload.kind === "cyberbiz-login-probe") return runCyberbizLoginProbe(payload, job);
+  if (payload.kind === "cyberbiz-upload") return processCyberbizUpload(payload, job);
   if (payload.kind === "cyberbiz-payout" || payload.kind === "cyberbiz-sales") {
     return runCyberbizJob(payload, job);
   }
