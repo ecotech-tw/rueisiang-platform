@@ -10,8 +10,8 @@ import { containerJobStatus, readContainerJob, submitContainerJob } from "../rep
 const MAX_BYTES = 25 * 1024 * 1024;
 
 function isFile(value: unknown): value is File {
-  return Boolean(value && typeof value === "object" && "name" in value && "stream" in value
-    && typeof value.name === "string" && typeof value.stream === "function");
+  return Boolean(value && typeof value === "object" && "name" in value && "arrayBuffer" in value
+    && typeof value.name === "string" && typeof value.arrayBuffer === "function");
 }
 
 function configured(env: AppEnv["Bindings"]): boolean {
@@ -57,7 +57,8 @@ export const cyberbizReportUpload = new Hono<AppEnv>()
     const key = `cyberbiz-upload/${requestId}/${token}.xlsx`;
     const origin = (c.env.SHOPEE_SOURCE_BASE_URL || c.env.PUBLIC_APP_URL || new URL(c.req.url).origin).replace(/\/+$/, "");
     try {
-      await c.env.UPLOADS.put(key, file.stream(), {
+      // R2 的串流必須有已知長度；此處已有 25 MB 上限，沿用其他報表入口的有界緩衝。
+      await c.env.UPLOADS.put(key, await file.arrayBuffer(), {
         httpMetadata: { contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
         customMetadata: { filename: file.name, expiresAt: String(Date.now() + 25 * 60 * 60_000) },
       });
