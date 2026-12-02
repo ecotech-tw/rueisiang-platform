@@ -11,8 +11,6 @@ import { readSheet, readZipEntries, writeZipEntries } from "./parser.mjs";
  * 在 Google Sheets 會變成 #NAME?，直接寫 UNIQUE(...) / FILTER(...) 反而正常運算。
  */
 
-const SHEET_ENTRY = "xl/worksheets/sheet1.xml";
-
 function escapeXml(text) {
   return String(text)
     .replace(/&/g, "&amp;")
@@ -79,7 +77,7 @@ export async function addPayoutColumns(filePath, {
     throw new Error("config.json 的 columns 必須是非空陣列。");
   }
 
-  const { cells, maxRow } = await readSheet(filePath);
+  const { cells, maxRow, sheetKey } = await readSheet(filePath);
 
   // 只算真的有關帳時間或收入金額的列，避免把空白列也算進來
   let lastRow = firstDataRow - 1;
@@ -99,10 +97,6 @@ export async function addPayoutColumns(filePath, {
   const fill = (text) => String(text).replaceAll("{last}", String(rangeEnd));
 
   const entries = await readZipEntries(filePath);
-  const sheetKey = entries.has(SHEET_ENTRY)
-    ? SHEET_ENTRY
-    : [...entries.keys()].find((name) => /^xl\/worksheets\/[^/]+\.xml$/.test(name));
-  if (!sheetKey) throw new Error("xlsx 裡沒有工作表。");
   let xml = entries.get(sheetKey).toString("utf8");
 
   // 樣式索引從檔案現有的標題列與第一列資料抄過來

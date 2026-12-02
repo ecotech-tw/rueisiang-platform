@@ -156,7 +156,7 @@ function sheetPaths(entries) {
   return paths;
 }
 
-function readCells(xml, shared) {
+function readCells(xml, shared, maxRows = Infinity) {
   const cells = new Map();
   let maxRow = 0;
 
@@ -169,7 +169,7 @@ function readCells(xml, shared) {
     const ref = /r="([A-Z]+\d+)"/.exec(attrs)?.[1];
     if (!ref) continue;
     const type = /t="([^"]+)"/.exec(attrs)?.[1];
-    if (Number(/\d+$/.exec(ref)[0]) > 10_002) throw new Error("報表最多支援 10,000 列資料。");
+    if (Number(/\d+$/.exec(ref)[0]) > maxRows) throw new Error(`報表超過允許的 ${maxRows} 列（含表頭）。`);
     if (type === "e") throw new Error(`報表 ${ref} 含有 Excel 錯誤，請修正後重新上傳。`);
     const rawValue = /<v>([\s\S]*?)<\/v>/.exec(inner)?.[1];
     const inlineText = [...inner.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)]
@@ -189,16 +189,16 @@ function readCells(xml, shared) {
   return { cells, maxRow };
 }
 
-/** 回傳 { cells: Map<"A1", value>, maxRow } */
-export async function readSheet(filePath) {
+/** 工作簿順序與 sheetN.xml 的 N 無關；讀檔與欄位注入必須使用同一個 sheetKey。 */
+export async function readSheet(filePath, { maxRows } = {}) {
   const entries = await readZipEntries(filePath);
-  const sheetName =
-    [...entries.keys()].find((name) => /^xl\/worksheets\/sheet1\.xml$/.test(name)) ??
-    [...entries.keys()].find((name) => /^xl\/worksheets\/.*\.xml$/.test(name));
-  if (!sheetName) throw new Error("xlsx 裡沒有工作表。");
+  const sheetKey = [...sheetPaths(entries).values()][0]
+    ?? [...entries.keys()].find((name) => /^xl\/worksheets\/sheet1\.xml$/.test(name))
+    ?? [...entries.keys()].find((name) => /^xl\/worksheets\/[^/]+\.xml$/.test(name));
+  if (!sheetKey || !entries.has(sheetKey)) throw new Error("xlsx 裡找不到工作簿指定的第一張工作表。");
 
   const shared = parseSharedStrings(entries.get("xl/sharedStrings.xml")?.toString("utf8"));
-  return readCells(entries.get(sheetName).toString("utf8"), shared);
+  return { ...readCells(entries.get(sheetKey).toString("utf8"), shared, maxRows), sheetKey };
 }
 
 /**

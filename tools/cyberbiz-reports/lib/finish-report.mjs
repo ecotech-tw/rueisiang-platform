@@ -35,9 +35,9 @@ function ingestRows(sheet, preview, range, store) {
 }
 
 /** 自動下載與手動上傳只在取檔方式不同；取到 XLSX 後共用同一條帳務流程。 */
-export async function finishDownloadedReport({ kind, filePath, store, range, config, env, skipUpload = false, result }, dependencies = {}) {
+export async function finishDownloadedReport({ kind, filePath, store, range, config, env, skipUpload = false, maxRows, result }, dependencies = {}) {
   const io = { readSheet, addPayoutColumns, accessToken, findByName, uploadXlsx, verifyFormulaByTempCopy, ingestCyberbizReport, log, ...dependencies };
-  const sheet = await io.readSheet(filePath);
+  const sheet = await io.readSheet(filePath, { maxRows });
   const detected = reportDateRange(sheet.cells.get("A1"));
   if (detected.start !== range.start || detected.end !== range.end) {
     throw Object.assign(new Error("原始檔的日期區間與預覽不一致，請重新解析。"), { code: "RANGE_MISMATCH" });

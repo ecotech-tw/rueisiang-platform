@@ -16,7 +16,7 @@ const payload = {
 };
 const env = { GOOGLE_REPORTS_OAUTH_CLIENT_ID: "client", GOOGLE_REPORTS_OAUTH_CLIENT_SECRET: "secret", GOOGLE_REPORTS_DRIVE_REFRESH_TOKEN: "refresh", CYBERBIZ_REPORT_INGEST_TOKEN: "ingest" };
 
-async function workbook(kind) {
+async function workbook(kind, { extraRow } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "cb-upload-fixture-"));
   try {
     const rows = kind === "payout" ? [
@@ -34,7 +34,7 @@ async function workbook(kind) {
       return typeof value === "number" ? `<c r="${ref}"><v>${value}</v></c>` : `<c r="${ref}" t="inlineStr"><is><t>${escape(value)}</t></is></c>`;
     }).join("")}</row>`).join("")}</sheetData></worksheet>`;
     const target = path.join(directory, "source.xlsx");
-    await writeZipEntries(target, new Map([["xl/worksheets/sheet1.xml", Buffer.from(xml)], ["xl/styles.xml", Buffer.from("<styleSheet/>")]]));
+    await writeZipEntries(target, new Map([["xl/worksheets/sheet1.xml", Buffer.from(extraRow ? xml.replace("</sheetData>", `<row r="${extraRow}"><c r="A${extraRow}" t="inlineStr"><is><t>尾列資料</t></is></c></row></sheetData>`) : xml)], ["xl/styles.xml", Buffer.from("<styleSheet/>")]]));
     return await readFile(target);
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
@@ -89,6 +89,20 @@ test("銷售保存位元組完全相同的來源 XLSX，不轉格式也不補出
   });
   assert.equal(job.status, "succeeded");
   assert.equal(job.result.salesRows, 1);
+});
+
+test("手動入口保留 10,000 筆資料上限，超限在上傳 Drive 前拒絕", async () => {
+  const bytes = await workbook("sales", { extraRow: 10003 });
+  const job = {};
+  const calls = [];
+  await processCyberbizUpload({ ...payload, reportKind: "sales" }, job, {
+    env, config: await loadConfig(),
+    fetcher: async (_url, init) => { calls.push(init?.method ?? "GET"); return new Response(init?.method === "POST" ? "" : bytes); },
+  });
+  assert.equal(job.status, "failed");
+  assert.match(job.error, /10002/);
+  assert.equal(job.result.stores[0].steps.verify, "fail");
+  assert.deepEqual(calls, ["GET", "POST"]);
 });
 
 test("解析或公式失敗仍保留執行摘要並清理暫存，不會宣告成功", async () => {

@@ -65,7 +65,7 @@ export async function processCyberbizUpload(payload, job, { fetcher = fetch, fin
     const filePath = path.join(tempDir, name);
     await writeFile(filePath, bytes);
     const config = suppliedConfig ?? await loadConfig();
-    await finish({ kind: payload.reportKind, filePath, store: payload.store, range, config, env: driverEnv, result }, {
+    await finish({ kind: payload.reportKind, filePath, store: payload.store, range, config, env: driverEnv, maxRows: 10_002, result }, {
       log: (message) => { job.progress = message.trim().slice(0, 240); },
     });
     if (["ok", "partial"].includes(result.steps.ingest)) job.result[payload.reportKind === "sales" ? "salesRows" : "payoutRows"] = result.rows;
