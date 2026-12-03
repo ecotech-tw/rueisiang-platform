@@ -1,4 +1,5 @@
 import { parseDbDate } from "@rueisiang/db/db-timestamp";
+import { isWholeReportMonth } from "../../../../../../tools/cyberbiz-reports/lib/report-cells.mjs";
 import { useMemo, useState } from "react";
 import { Pager } from "../../../shell/Pager.js";
 import { SortableHeader } from "../../../shell/SortableHeader.js";
@@ -23,11 +24,12 @@ function formatTime(value: string): string {
   return parsed ? parsed.toLocaleString("zh-TW", { hour12: false }) : value;
 }
 
-/** 官網是半月一期，用月份表示比起訖日好讀；其他報表照原本的起訖日顯示。 */
+/** 自動下載可選完整月份範圍；單期上傳須顯示日期，才能區分上下半月。 */
 function formatRange(row: Pick<ReportRunListRow, "kind" | "startDate" | "endDate">): string {
-  if (row.kind !== "cyberbiz-shop") return `${row.startDate} ~ ${row.endDate}`;
   const start = row.startDate.slice(0, 7);
   const end = row.endDate.slice(0, 7);
+  const fullMonths = row.startDate.endsWith("-01") && isWholeReportMonth({ start: `${end}-01`, end: row.endDate });
+  if (row.kind !== "cyberbiz-shop" || !fullMonths) return `${row.startDate} ~ ${row.endDate}`;
   return start === end ? start : `${start} ~ ${end}`;
 }
 
