@@ -1,6 +1,7 @@
 import * as XLSX from "xlsx";
 import { describe, expect, it } from "vitest";
 import { parseCyberbizUpload } from "./cyberbiz-upload-parser.js";
+import { shopFixtureRows } from "../../../../../../tools/cyberbiz-reports/test/shop-fixture.mjs";
 
 function file(rows: unknown[][], name = "report.xlsx") {
   const workbook = XLSX.utils.book_new();
@@ -28,7 +29,30 @@ function sales(range = "2026-07-01 00:00:00 +0800 ~ 2026-07-31 23:59:59 +0800") 
   ];
 }
 
+function shopFile(change: (sheets: Map<string, (string | number)[][]>) => void = () => {}) {
+  const sheets = shopFixtureRows();
+  change(sheets);
+  const workbook = XLSX.utils.book_new();
+  for (const [name, rows] of sheets) XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(rows), name);
+  const buffer = XLSX.write(workbook, { bookType: "xlsx", type: "array" }) as ArrayBuffer;
+  return { name: "官網.xlsx", size: buffer.byteLength, arrayBuffer: async () => buffer };
+}
+
 describe("CYBERBIZ 手動上傳解析", () => {
+  it("官網依名稱選取三張表，包含退款與運費，不把第一張備註當報表", async () => {
+    const { preview } = await parseCyberbizUpload(shopFile(), "shop");
+    expect(preview).toMatchObject({ kind: "shop", coverageStart: "2026-07-01", coverageEnd: "2026-07-15", revenueAmount: 900, settlementAmount: 800,
+      items: expect.arrayContaining([{ sku: "CYBERBIZ-CHARGE-運費", productName: "運費", category: "未分類", quantity: 1, grossAmount: 100, discountAmount: 0, salesAmount: 100 }]),
+      dailyPayouts: [{ businessDate: "2026-07-01", payoutAmount: 900 }, { businessDate: "2026-07-15", payoutAmount: -100 }],
+    });
+  });
+
+  it("官網缺工作表、金額不符、跨期與超過列數都拒絕預覽", async () => {
+    await expect(parseCyberbizUpload(shopFile((sheets) => { sheets.delete("訂單明細"); }), "shop")).rejects.toThrow("找不到工作表");
+    await expect(parseCyberbizUpload(shopFile((sheets) => { sheets.get("對帳總表")![10]![2] = 801; }), "shop")).rejects.toThrow("撥款金額對不上");
+    await expect(parseCyberbizUpload(shopFile((sheets) => { sheets.get("訂單明細（依商品拆分）")![0]![0] = "對帳區間：2026/07/16 ~ 2026/07/31"; }), "shop")).rejects.toThrow("對帳區間不一致");
+    await expect(parseCyberbizUpload(shopFile((sheets) => { sheets.get("訂單明細")![10002] = ["超限"]; }), "shop")).rejects.toThrow("10,000");
+  });
   it("以收入金額按日彙總，忽略入庫、零用金及人工對帳欄位", async () => {
     const result = await parseCyberbizUpload(file(payout()), "payout");
     expect(result.preview).toEqual({ kind: "payout", coverageStart: "2026-07-01", coverageEnd: "2026-07-31", rows: [

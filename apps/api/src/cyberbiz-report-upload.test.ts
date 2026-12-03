@@ -75,7 +75,7 @@ beforeEach(async () => {
   await db().update(scopes).set({ driveFolderUrl: DRIVE }).where(eq(scopes.id, SCOPE));
   await upsertReportScope(db(), { id: "cyberbiz:store:disabled-upload", name: "停用店", scopeKind: "store", sourceType: "cyberbiz", active: false });
   await upsertReportScope(db(), { id: "shopee:store:upload-test", name: "其他平台", scopeKind: "store", sourceType: "shopee" });
-  await upsertReportScope(db(), { id: "cyberbiz:channel:shop-upload", name: "官網", scopeKind: "channel", sourceType: "cyberbiz" });
+  await upsertReportScope(db(), { id: "cyberbiz:channel:shop-upload", name: "其他通路", scopeKind: "channel", sourceType: "cyberbiz" });
 });
 afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
 
@@ -96,6 +96,41 @@ describe("CYBERBIZ 原始報表背景處理", () => {
     expect((await request("payout", form(), auth)).status).toBe(202);
     expect((await request("sales", form(), auth)).status).toBe(403);
     expect((await request("sales", undefined, auth)).status).toBe(403);
+    expect((await request("shop", undefined, auth)).status).toBe(403);
+    expect((await request("shop", form(), auth)).status).toBe(403);
+  });
+
+  it("官網獨立檢查權限、固定通路與半月期間；門市權限不能代用", async () => {
+    const shopId = "cyberbiz:channel:shop";
+    await upsertReportScope(db(), { id: shopId, name: "官網", scopeKind: "channel", sourceType: "cyberbiz" });
+    await db().update(scopes).set({ driveFolderUrl: DRIVE }).where(eq(scopes.id, shopId));
+    await db().insert(roles).values({ id: "shop-upload-role", roleKey: "shop-upload", name: "只可官網" });
+    await db().insert(rolePermissionGrants).values({ roleId: "shop-upload-role", permission: "tools:shop-report:run" });
+    const auth = await userCookie("shop-only", "shop-upload-role");
+    const shopForm = () => form({ scopeId: shopId, end: "2026-07-15" });
+    expect((await request("shop", undefined, "")).status).toBe(401);
+    expect((await request("sales", form(), auth)).status).toBe(403);
+    expect((await request("payout", form(), auth)).status).toBe(403);
+    expect(await (await request("shop", undefined, auth)).json()).toMatchObject({ scopes: [{ id: shopId }], latestRequestId: null });
+    for (const body of [form({ end: "2026-07-15" }), form({ scopeId: "cyberbiz:channel:shop-upload", end: "2026-07-15" }), form({ scopeId: shopId }), form({ scopeId: shopId, end: "2026-07-14" })]) {
+      expect((await request("shop", body, auth)).status).toBe(400);
+    }
+    env.CYBERBIZ_REPORT_INGEST_TOKEN = "";
+    expect((await request("shop", shopForm(), auth)).status).toBe(503);
+    env.CYBERBIZ_REPORT_INGEST_TOKEN = "ingest-secret";
+    expect((await request("shop", shopForm(), auth)).status).toBe(202);
+    const requestId = payloads[0]!.requestId as string;
+    expect(payloads[0]).toMatchObject({ reportKind: "shop", start: "2026-07-01", end: "2026-07-15", store: { scopeId: shopId, driveFolderUrl: DRIVE } });
+    expect(await listReportRuns(db(), { kinds: ["cyberbiz-shop"] })).toMatchObject([{ requestId, kind: "cyberbiz-shop" }]);
+    expect(await (await request("shop", undefined, auth)).json()).toMatchObject({ latestRequestId: requestId });
+    expect(await (await request("sales")).json()).toMatchObject({ latestRequestId: null });
+    expect(await (await request("payout")).json()).toMatchObject({ latestRequestId: null });
+    expect((await status("shop", requestId)).status).toBe(200);
+    expect((await status("sales", requestId)).status).toBe(404);
+    expect((await status("payout", requestId)).status).toBe(404);
+    await db().update(scopes).set({ archivedAt: "2026-08-01 00:00:00" }).where(eq(scopes.id, shopId));
+    expect((await request("shop", shopForm(), auth)).status).toBe(400);
+    expect(await (await request("shop", undefined, auth)).json()).toMatchObject({ scopes: [] });
   });
 
   it("只提供啟用的 CYBERBIZ 實體店，拒絕錯誤與封存店別", async () => {

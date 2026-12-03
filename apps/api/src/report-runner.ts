@@ -13,7 +13,7 @@ export interface CyberbizRunnerStore {
 export type CyberbizRunnerPayload =
   | {
     kind: "cyberbiz-upload";
-    reportKind: "payout" | "sales";
+    reportKind: "payout" | "sales" | "shop";
     requestId: string;
     start: string;
     end: string;

@@ -1,8 +1,9 @@
-import { findCyberbizReportRun, isValidReportDate, latestCyberbizUploadRun, listPayoutStores, recordCyberbizReportRun, readReportRunOutcome, updateReportRun } from "@rueisiang/db";
+import { findCyberbizReportRun, isValidReportDate, latestCyberbizUploadRun, listCyberbizUploadScopes, recordCyberbizReportRun, readReportRunOutcome, updateReportRun, type CyberbizReportRunKind } from "@rueisiang/db";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import { isWholeReportMonth } from "../../../../tools/cyberbiz-reports/lib/report-cells.mjs";
+import { isShopStatementPeriod } from "../../../../tools/cyberbiz-reports/lib/shop-cells.mjs";
 import { type AppEnv } from "../env.js";
 import { requireAuth, requirePermission } from "../middleware/auth.js";
 import { containerJobStatus, readContainerJob, submitContainerJob } from "../report-runner.js";
@@ -23,20 +24,21 @@ export const cyberbizReportUpload = new Hono<AppEnv>()
   .use("*", requireAuth)
   .use("/:kind/*", async (c, next) => {
     const kind = c.req.param("kind");
-    if (kind !== "payout" && kind !== "sales") throw new HTTPException(400, { message: "報表類型不正確。" });
-    return requirePermission(kind === "payout" ? "tools:payout:run" : "tools:cyberbiz-sales:run")(c, next);
+    if (kind !== "payout" && kind !== "sales" && kind !== "shop") throw new HTTPException(400, { message: "報表類型不正確。" });
+    return requirePermission(kind === "shop" ? "tools:shop-report:run" : kind === "payout" ? "tools:payout:run" : "tools:cyberbiz-sales:run")(c, next);
   })
   .get("/:kind/scopes", async (c) => {
-    const kind = c.req.param("kind") as "payout" | "sales";
-    const [scopes, latest] = await Promise.all([listPayoutStores(c.get("db"), { enabledOnly: true }), latestCyberbizUploadRun(c.get("db"), kind)]);
+    const kind = c.req.param("kind") as CyberbizReportRunKind;
+    const [scopes, latest] = await Promise.all([listCyberbizUploadScopes(c.get("db"), kind), latestCyberbizUploadRun(c.get("db"), kind)]);
     return c.json({ scopes: scopes.map(({ id, name }) => ({ id, name })), configured: configured(c.env), latestRequestId: latest?.requestId ?? null });
   })
   .post("/:kind/import", bodyLimit({ maxSize: MAX_BYTES + 1024 * 1024, onError: () => { throw new HTTPException(413, { message: "檔案不能超過 25 MB。" }); } }), async (c) => {
     if (!configured(c.env) || !c.env.UPLOADS) throw new HTTPException(503, { message: "報表背景執行環境或 Google Drive 憑證尚未設定。" });
     const form = await c.req.formData();
     const scopeId = form.get("scopeId");
-    const scope = (await listPayoutStores(c.get("db"), { enabledOnly: true })).find((scope) => scope.id === scopeId);
-    if (!scope) throw new HTTPException(400, { message: "請選擇啟用中的 CYBERBIZ 店別。" });
+    const kind = c.req.param("kind") as CyberbizReportRunKind;
+    const scope = (await listCyberbizUploadScopes(c.get("db"), kind)).find((scope) => scope.id === scopeId);
+    if (!scope) throw new HTTPException(400, { message: kind === "shop" ? "請選擇啟用中的官網通路。" : "請選擇啟用中的 CYBERBIZ 店別。" });
     if (!/^https:\/\/drive\.google\.com\/.*(?:folders\/|[?&]id=)[\w-]+/.test(scope.driveFolderUrl)) {
       throw new HTTPException(400, { message: "請先在通路管理設定 Google Drive 資料夾。" });
     }
@@ -50,8 +52,8 @@ export const cyberbizReportUpload = new Hono<AppEnv>()
       throw new HTTPException(400, { message: "報表日期區間不正確，請重新解析。" });
     }
     const monthly = isWholeReportMonth({ start, end });
-    if (monthly && !c.env.CYBERBIZ_REPORT_INGEST_TOKEN?.trim()) throw new HTTPException(503, { message: "完整月份報表缺少 D1 匯入憑證，未執行 Drive 上傳。" });
-    const kind = c.req.param("kind") as "payout" | "sales";
+    if (kind === "shop" && !isShopStatementPeriod({ start, end })) throw new HTTPException(400, { message: "官網對帳單必須是 1–15 日或 16 日至月底的單一期報表。" });
+    if ((monthly || kind === "shop") && !c.env.CYBERBIZ_REPORT_INGEST_TOKEN?.trim()) throw new HTTPException(503, { message: "報表缺少 D1 匯入憑證，未執行 Drive 上傳。" });
     const requestId = `cf-upload-${crypto.randomUUID()}`;
     const token = crypto.randomUUID();
     const key = `cyberbiz-upload/${requestId}/${token}.xlsx`;

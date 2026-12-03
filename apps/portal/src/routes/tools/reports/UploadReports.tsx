@@ -12,7 +12,7 @@ export function UploadReports() {
   usePageTitle("上傳報表");
   const { permissions } = useSession();
   const sourcePermissions = {
-    cyberbiz: ["tools:payout:run", "tools:cyberbiz-sales:run"],
+    cyberbiz: ["tools:payout:run", "tools:cyberbiz-sales:run", "tools:shop-report:run"],
     shopee: ["tools:shopee-sales:run"],
     momo: ["tools:momo-report:run"],
   } as const;

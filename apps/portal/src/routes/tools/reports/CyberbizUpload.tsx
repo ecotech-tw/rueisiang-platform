@@ -12,6 +12,32 @@ function amount(value: number): string {
 }
 
 function UploadPreview({ preview }: { preview: ReportUploadPreview }) {
+  if (preview.kind === "shop") return (
+    <div className="flex min-w-0 flex-col gap-4">
+      <p className="text-muted">期間：{preview.coverageStart} ～ {preview.coverageEnd}</p>
+      <ReportSummary items={[
+        { label: "官網營業額（含運費與退款）", value: amount(preview.revenueAmount) },
+        { label: "半月撥款金額", value: amount(preview.settlementAmount) },
+        { label: "商品明細", value: `${preview.items.length} 個 SKU` },
+      ]} />
+      <DataTable aria-label="官網商品銷售預覽">
+        <thead><tr><th>SKU</th><th>商品名稱</th><th className="numeric">淨數量</th><th className="numeric">交易金額</th></tr></thead>
+        <tbody>{preview.items.slice(0, 100).map((item) => <tr key={item.sku}>
+          <td data-label="SKU"><code>{item.sku}</code></td><td data-label="商品名稱">{item.productName}</td>
+          <td data-label="淨數量" className="numeric">{item.quantity.toLocaleString("zh-TW")}</td>
+          <td data-label="交易金額" className="numeric">{amount(item.salesAmount)}</td>
+        </tr>)}</tbody>
+      </DataTable>
+      {preview.items.length > 100 ? <FormHint>僅預覽前 100 個 SKU，確認後會匯入全部 {preview.items.length} 個 SKU。</FormHint> : null}
+      <DataTable aria-label="官網每日淨入帳預覽">
+        <thead><tr><th>入帳日期</th><th className="numeric">可分配淨額</th></tr></thead>
+        <tbody>{preview.dailyPayouts.map((row) => <tr key={row.businessDate}>
+          <td data-label="入帳日期">{row.businessDate}</td><td data-label="可分配淨額" className="numeric">{amount(row.payoutAmount)}</td>
+        </tr>)}</tbody>
+      </DataTable>
+      <FormHint>每日淨入帳依訂單入帳日期與費用整理，不代表銀行逐日撥款；半月撥款仍以對帳單總額為準。</FormHint>
+    </div>
+  );
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <p className="text-muted">期間：{preview.coverageStart} ～ {preview.coverageEnd}</p>
@@ -120,14 +146,14 @@ function CyberbizUploadForm({ kind, kinds, onKindChange, sourceField }: {
   }
 
   return (
-    <Panel grows title="CYBERBIZ 報表" description="上傳手動下載的 POS 出金表或商品銷售總表，先預覽再確認匯入。">
+    <Panel grows title="CYBERBIZ 報表" description="上傳手動下載的 POS 出金表、商品銷售總表或官網半月對帳單，先預覽再確認匯入。">
       {scopesQuery.error ? <Alert tone="danger">{scopesQuery.error.message}</Alert> : null}
-      {!scopesQuery.isPending && !scopesQuery.error && !scopes.length ? <Alert tone="warning">尚未建立啟用中的 CYBERBIZ 店別，請先到通路管理設定。</Alert> : null}
+      {!scopesQuery.isPending && !scopesQuery.error && !scopes.length ? <Alert tone="warning">尚未建立啟用中的 CYBERBIZ {kind === "shop" ? "官網通路" : "店別"}，請先到通路管理設定。</Alert> : null}
       <FormRow as="form" className={`${FORM_ROW_SPACING} flex-none`} onSubmit={(event) => { event.preventDefault(); void execute(); }}>
         {sourceField}
         <SelectField className="min-w-[180px] flex-[1_1_190px]" label="報表類型" value={kind} options={kinds} onChange={(event) => onKindChange(event.target.value as CyberbizUploadKind)} disabled={busy} />
         <SelectField
-          className="min-w-[180px] flex-[1_1_190px]" label="店別" required
+          className="min-w-[180px] flex-[1_1_190px]" label={kind === "shop" ? "通路" : "店別"} required
           value={selectedScopeId} options={scopes.map((scope) => ({ label: scope.name, value: scope.id }))}
           placeholder="請選擇店別" disabled={busy || !scopes.length}
           onChange={(event) => { setScopeId(event.target.value); resetPreview(); }}
@@ -143,7 +169,9 @@ function CyberbizUploadForm({ kind, kinds, onKindChange, sourceField }: {
         </Button>
       </FormRow>
       <div className="mt-4 flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto">
-        <FormHint>請確認檔案屬於所選店別；報表內容無法驗證店名。原始 XLSX 由背景工作驗證後上傳 Drive，出金表會補上對帳欄位與公式並驗算；完整月份才匯入平台，平台數值沿用逐列四捨五入；自訂區間只存 Drive。出金同名月報另存新版本，不覆蓋人工對帳內容。</FormHint>
+        <FormHint>{kind === "shop"
+          ? "請至 CYBERBIZ 管理中心 → 對帳中心 → 對帳單列表，下載「對帳單」，不是「訂單明細」。保留完整活頁簿，每次上傳一期（1–15 日或 16 日至月底）。背景工作會驗算並保存原始 XLSX 至官網 Drive，再匯入商品與每日淨入帳；不會確認 CYBERBIZ 帳款。"
+          : "請確認檔案屬於所選店別；報表內容無法驗證店名。原始 XLSX 由背景工作驗證後上傳 Drive，出金表會補上對帳欄位與公式並驗算；完整月份才匯入平台，平台數值沿用逐列四捨五入；自訂區間只存 Drive。出金同名月報另存新版本，不覆蓋人工對帳內容。"}</FormHint>
         {scopesQuery.data?.configured === false ? <Alert tone="warning">報表背景執行環境或 Google Drive 憑證尚未設定，請聯絡管理者。</Alert> : null}
         {fileTooLarge ? <Alert tone="danger">檔案不能超過 25 MB。</Alert> : null}
         {error ? <Alert tone="danger">{error}</Alert> : null}
@@ -151,7 +179,7 @@ function CyberbizUploadForm({ kind, kinds, onKindChange, sourceField }: {
         {parsed ? (
           <>
             <strong>匯入預覽：{scopes.find((scope) => scope.id === selectedScopeId)?.name}</strong>
-            <Alert tone="warning">{!monthly ? "此檔不是單一完整月份，只會上傳 Drive，不會變更平台報表。" : kind === "sales"
+            <Alert tone="warning">{kind === "shop" ? "確認後會取代官網同一期的系統匯入資料，兩期自動加總月報，不會重複累加；人工修訂資料仍優先。Drive 同名檔新增保存，不覆寫舊檔。" : !monthly ? "此檔不是單一完整月份，只會上傳 Drive，不會變更平台報表。" : kind === "sales"
               ? "確認後會取代此店此月份的系統匯入資料。未對應 SKU 不會納入銷售統計；人工修訂資料仍優先。"
               : "確認後會更新檔案所列日期的出金金額，不會重複累加；人工修訂資料仍優先。"}</Alert>
             {parsed.preview.kind === "sales" && parsed.preview.skippedRows?.length ? <Alert tone="warning">有 {parsed.preview.skippedRows.length} 列缺少 SKU；原檔仍會保存，其餘資料會繼續處理，但本次工作將標示未完成，需補正後重傳。</Alert> : null}
@@ -159,7 +187,7 @@ function CyberbizUploadForm({ kind, kinds, onKindChange, sourceField }: {
           </>
         ) : null}
         {statusQuery.error ? <Alert tone="danger">{statusQuery.error.message}</Alert> : null}
-        {requestId ? <WorkflowRunPanel tracking={!completed} latest={latest} steps={statusQuery.data?.steps ?? []} successLabel="處理完成" artifactNote="原始報表保存在 Drive；櫃位 POS 與備註仍由人工填寫。" /> : null}
+        {requestId ? <WorkflowRunPanel tracking={!completed} latest={latest} steps={statusQuery.data?.steps ?? []} successLabel="處理完成" artifactNote={kind === "shop" ? "完整對帳單保存在 Drive；CYBERBIZ 帳款需人工確認。" : "原始報表保存在 Drive；櫃位 POS 與備註仍由人工填寫。"} /> : null}
         {stores.map((store, index) => <div key={index} className="flex flex-col gap-2">
           {store.sheetUrl && /^https:\/\/(drive|docs)\.google\.com\//.test(store.sheetUrl) ? <a className="link" href={store.sheetUrl} target="_blank" rel="noopener noreferrer">開啟 Drive 報表</a> : null}
           {store.note ? <Alert tone="info">{store.note}</Alert> : null}
@@ -175,6 +203,7 @@ export function CyberbizUpload({ sourceField }: { sourceField?: ReactNode }) {
   const kinds: { value: CyberbizUploadKind; label: string }[] = [];
   if (permissions.has("tools:payout:run")) kinds.push({ value: "payout", label: "出金表" });
   if (permissions.has("tools:cyberbiz-sales:run")) kinds.push({ value: "sales", label: "商品銷售總表" });
+  if (permissions.has("tools:shop-report:run")) kinds.push({ value: "shop", label: "官網對帳單" });
   const [selectedKind, setSelectedKind] = useState<CyberbizUploadKind>(kinds[0]?.value ?? "payout");
   const kind = kinds.find((option) => option.value === selectedKind)?.value ?? kinds[0]?.value;
   if (!kind) return <Alert tone="warning">你沒有 CYBERBIZ 報表執行權限。</Alert>;

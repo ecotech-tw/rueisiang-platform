@@ -83,7 +83,7 @@ export async function readReportRunOutcome(db: Database, requestId: string) {
 const KIND_SQL = sql`CASE
   WHEN run.source_type = 'shopee' THEN 'shopee'
   WHEN run.source_type = 'momo' THEN 'momo-sales'
-  WHEN run.request_id LIKE ${`${SHOP_REQUEST_PREFIX}%`} THEN 'cyberbiz-shop'
+  WHEN run.request_id LIKE ${`${SHOP_REQUEST_PREFIX}%`} OR (run.imports_sales = 1 AND run.imports_payout = 1) THEN 'cyberbiz-shop'
   WHEN run.imports_sales = 1 THEN 'cyberbiz-sales'
   ELSE 'cyberbiz-payout'
 END`;
