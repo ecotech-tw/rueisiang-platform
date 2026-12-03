@@ -1,5 +1,4 @@
 import {
-  insertReportPayoutDaily,
   insertReportSalesPeriod,
   upsertReportScope,
   type NewReportPayoutDaily,
@@ -137,12 +136,6 @@ export const cyberbizReportsInternal = new Hono<AppEnv>()
         name: input.scopeName,
         sourceType: "cyberbiz",
       });
-      const sales = await insertReportSalesPeriod(db, {
-        scopeId: input.scopeId,
-        periodStart: input.periodStart,
-        periodEnd: input.periodEnd,
-        rows: input.rows,
-      });
       // 官網沒有逐日銀行撥款；dailyRows 是依入帳日整理的可分配淨額，供報表按日查詢。
       // 舊呼叫端沒有 dailyRows 時仍保留半月期末列，避免舊版 runner 的資料消失。
       const payoutRows = input.dailyRows?.map((row) => ({ ...row, scopeId: input.scopeId })) ?? [{
@@ -150,10 +143,12 @@ export const cyberbizReportsInternal = new Hono<AppEnv>()
         businessDate: input.periodEnd,
         payoutAmount: input.settlementAmount,
       }];
-      await insertReportPayoutDaily(db, payoutRows, undefined, {
+      const sales = await insertReportSalesPeriod(db, {
         scopeId: input.scopeId,
-        startDate: input.periodStart,
-        endDate: input.periodEnd,
+        periodStart: input.periodStart,
+        periodEnd: input.periodEnd,
+        rows: input.rows,
+        payoutRows,
       });
       return c.json({ result: { scopeId: input.scopeId, ...sales, settlementAmount: input.settlementAmount, dailyPayoutCount: payoutRows.length } }, 200);
     } catch (error) {

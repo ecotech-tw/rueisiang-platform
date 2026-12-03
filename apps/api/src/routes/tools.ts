@@ -80,7 +80,7 @@ import {
   cyberbizRunnerConfigured,
   isContainerRequestId,
   newContainerRequestId,
-  readContainerJob,
+  readCyberbizContainerJob,
   submitContainerJob,
   usesContainerRunner,
 } from "../report-runner.js";
@@ -348,7 +348,7 @@ export const tools = new Hono<AppEnv>()
   .get("/payout/status", requirePermission("tools:payout:run"), async (c) => {
     const requestId = c.req.query("requestId") ?? undefined;
     if (requestId && isContainerRequestId(requestId)) {
-      return c.json(containerJobStatus(await readContainerJob(c.env, requestId), requestId));
+      return c.json(containerJobStatus(await readCyberbizContainerJob(c.env, c.get("db"), requestId, "payout"), requestId));
     }
     const github = payoutGithub(c.env);
     if (!github) throw new HTTPException(503, { message: "平台還沒設定 GITHUB_TOKEN。" });

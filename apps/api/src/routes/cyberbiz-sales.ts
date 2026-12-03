@@ -13,7 +13,7 @@ import {
   cyberbizRunnerConfigured,
   isContainerRequestId,
   newContainerRequestId,
-  readContainerJob,
+  readCyberbizContainerJob,
   submitContainerJob,
   usesContainerRunner,
 } from "../report-runner.js";
@@ -146,7 +146,7 @@ export const cyberbizSales = new Hono<AppEnv>()
   .get("/status", requirePermission("tools:cyberbiz-sales:run"), async (c) => {
     const requestId = c.req.query("requestId") ?? undefined;
     if (requestId && isContainerRequestId(requestId)) {
-      return c.json(containerJobStatus(await readContainerJob(c.env, requestId), requestId));
+      return c.json(containerJobStatus(await readCyberbizContainerJob(c.env, c.get("db"), requestId, "sales"), requestId));
     }
     const github = cyberbizSalesGithub(c.env);
     if (!github) throw new HTTPException(503, { message: "平台還沒設定 GitHub workflow。" });
