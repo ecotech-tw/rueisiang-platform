@@ -1,7 +1,7 @@
 import { createDatabase, insertReportSalesPeriod, upsertReportScope } from "@rueisiang/db";
-import { reportItemSalesMonthly, reportItemSalesPeriod, items } from "@rueisiang/db/schema";
+import { reportItemSalesMonthly, reportItemSalesPeriod, reportPayoutDaily, items } from "@rueisiang/db/schema";
 import { and, eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createTargetOnlyD1 } from "./local-d1/d1.js";
 
 /*
@@ -63,6 +63,59 @@ describe("官網半月對帳表匯入", () => {
       { sku: "SKU-A", netQuantity: 5, salesAmount: 500 },
       { sku: "SKU-B", netQuantity: 1, salesAmount: 100 },
     ]);
+  });
+
+  it.each([false, true])("兩入口並行仍維持期間、月報與每日淨入帳一致（同一期：%s）", async (samePeriod) => {
+    await db.insert(items).values({ id: "concurrent-item", source: "custom", kind: "sellable", sku: "SKU-A", name: "商品甲" });
+    const other = createDatabase(d1 as never);
+    let reached!: () => void;
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => { reached = resolve; });
+    const resume = new Promise<void>((resolve) => { release = resolve; });
+    const batch = db.batch.bind(db);
+    const spy = vi.spyOn(db, "batch").mockImplementation(async (statements) => {
+      if (statements.some((statement) => "toSQL" in statement && typeof statement.toSQL === "function"
+        && (statement.toSQL() as { sql: string }).sql.includes('delete from "report_item_sales_monthly"'))) {
+        reached();
+        await resume;
+      }
+      return batch(statements);
+    });
+    const first = insertReportSalesPeriod(db, { ...firstHalf, rows: [firstHalf.rows[0]!], payoutRows: [{ businessDate: "2026-08-03", payoutAmount: 100 }] });
+    await ready;
+    try {
+      await insertReportSalesPeriod(other, { ...(samePeriod ? firstHalf : secondHalf), rows: [secondHalf.rows[0]!], payoutRows: [{ businessDate: samePeriod ? "2026-08-05" : "2026-08-20", payoutAmount: 270 }] });
+    } finally { release(); }
+    await first;
+    spy.mockRestore();
+    expect(await monthly()).toMatchObject([{ sku: "SKU-A", netQuantity: samePeriod ? 2 : 5, salesAmount: samePeriod ? 200 : 500 }]);
+    expect((await db.select().from(reportItemSalesPeriod)).reduce((sum, row) => sum + row.salesAmount, 0)).toBe(samePeriod ? 200 : 500);
+    const payouts = await db.select({ businessDate: reportPayoutDaily.businessDate, payoutAmount: reportPayoutDaily.payoutAmount }).from(reportPayoutDaily).orderBy(reportPayoutDaily.businessDate);
+    expect(payouts).toEqual(samePeriod ? [{ businessDate: "2026-08-03", payoutAmount: 100 }]
+      : [{ businessDate: "2026-08-03", payoutAmount: 100 }, { businessDate: "2026-08-20", payoutAmount: 270 }]);
+  });
+
+  it("每日淨入帳寫入失敗，期間與月報一併回滾，人工資料不受影響", async () => {
+    await insertReportSalesPeriod(db, { ...firstHalf, payoutRows: [{ businessDate: "2026-08-03", payoutAmount: 100 }] });
+    const [item] = await db.select().from(items).where(eq(items.sku, "SKU-A"));
+    await db.insert(reportItemSalesMonthly).values({ scopeId: SCOPE, reportMonth: "2026-08", itemId: item!.id, recordOrigin: "manual", reportRunId: null, salesAmount: 777, updatedByEmail: "finance@example.com" });
+    const beforeMonthly = await monthly();
+    const beforePeriods = await db.select().from(reportItemSalesPeriod);
+    d1.sqlite.exec(`CREATE TRIGGER reject_review_payout BEFORE INSERT ON report_payout_daily
+      WHEN NEW.payout_amount = 999 BEGIN SELECT RAISE(ABORT, '測試每日入帳寫入失敗'); END`);
+    await expect(insertReportSalesPeriod(db, { ...firstHalf, rows: [{ ...firstHalf.rows[0]!, salesAmount: 999 }], payoutRows: [{ businessDate: "2026-08-04", payoutAmount: 999 }] })).rejects.toThrow();
+    expect(await monthly()).toEqual(beforeMonthly);
+    expect(await db.select().from(reportItemSalesPeriod)).toEqual(beforePeriods);
+    expect(await db.select().from(reportPayoutDaily)).toMatchObject([{ businessDate: "2026-08-03", payoutAmount: 100 }]);
+  });
+
+  it("SQL 月加總可重建多於單批 SKU，空白更正不殘留舊列", async () => {
+    const rows = Array.from({ length: 40 }, (_, index) => ({ sku: `BULK-${index}`, grossQuantity: 1, netQuantity: 1, salesAmount: index + 1 }));
+    await insertReportSalesPeriod(db, { ...firstHalf, rows });
+    expect(await monthly()).toHaveLength(40);
+    expect((await monthly()).reduce((sum, row) => sum + row.salesAmount, 0)).toBe(820);
+    await insertReportSalesPeriod(db, { ...firstHalf, rows: [] });
+    expect(await monthly()).toEqual([]);
   });
 
   it("同一份重傳兩次的結果跟傳一次一樣", async () => {

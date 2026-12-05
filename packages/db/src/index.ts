@@ -213,6 +213,7 @@ export {
   findCyberbizReportRun,
   listCyberbizReportRuns,
   latestCyberbizUploadRun,
+  listCyberbizUploadScopes,
   recordCyberbizReportRun,
   type CyberbizReportRun,
   type CyberbizReportRunKind,

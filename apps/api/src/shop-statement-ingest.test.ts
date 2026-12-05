@@ -91,6 +91,20 @@ describe("官網對帳單匯入", () => {
       .toMatchObject([{ businessDate: "2026-08-31", payoutAmount: 64000 }]);
   });
 
+  it("兩期自動加總，重傳或更正只替換當期；零元更正清除當期不殘留", async () => {
+    const first = { ...statement, periodStart: "2026-08-01", periodEnd: "2026-08-15", settlementAmount: 180,
+      rows: [{ sku: "SKU-A", productName: "商品甲", quantity: 2, salesAmount: 200 }], dailyRows: [{ businessDate: "2026-08-03", payoutAmount: 180 }] };
+    const second = { ...statement, settlementAmount: 270, rows: [{ sku: "SKU-A", productName: "商品甲", quantity: 3, salesAmount: 300 }], dailyRows: [{ businessDate: "2026-08-20", payoutAmount: 270 }] };
+    expect((await post(first)).status).toBe(200);
+    expect((await post(second)).status).toBe(200);
+    expect((await post(first)).status).toBe(200);
+    expect(await db().select().from(reportItemSalesMonthly)).toMatchObject([{ netQuantity: 5, salesAmount: 500 }]);
+    expect(await db().select().from(reportPayoutDaily)).toHaveLength(2);
+    expect((await post({ ...first, settlementAmount: 0, rows: [], dailyRows: [] })).status).toBe(200);
+    expect(await db().select().from(reportItemSalesMonthly)).toMatchObject([{ netQuantity: 3, salesAmount: 300 }]);
+    expect(await db().select().from(reportPayoutDaily)).toMatchObject([{ businessDate: "2026-08-20", payoutAmount: 270 }]);
+  });
+
   it("token 不對就回 401，什麼都不寫", async () => {
     const response = await post(statement, "wrong");
     expect(response.status).toBe(401);

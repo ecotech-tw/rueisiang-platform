@@ -3,11 +3,13 @@ import type { Database } from "./client.js";
 import { inJsonArray } from "./sql-lists.js";
 import { normalizeReportScopeName, scopeSourceTypeFromId } from "./report-data.js";
 import { reportRunScopes, reportRuns, scopes } from "./schema/reports.js";
-import { SHOP_REQUEST_PREFIX } from "./shop-report.js";
+import { SHOP_REQUEST_PREFIX, SHOP_SCOPE_ID } from "./shop-report.js";
+import { listPayoutStores } from "./payout.js";
+import { listReportManagementScopes } from "./report-manual.js";
 import type { SalesTopSkuMetric } from "./report-analytics.js";
 import type { ReportGroupBy, ReportPayoutQuery, ReportSalesQuery } from "./report-data.js";
 
-export type CyberbizReportRunKind = "sales" | "payout";
+export type CyberbizReportRunKind = "sales" | "payout" | "shop";
 export interface CyberbizReportRun {
   id: string;
   requestId: string;
@@ -54,12 +56,12 @@ async function asCyberbizReportRun(db: Database, run: typeof reportRuns.$inferSe
   return {
     id: run.id,
     requestId: run.requestId,
-    reportKind: run.importsSales === 1 ? "sales" : "payout",
+    reportKind: run.importsSales === 1 ? (run.importsPayout === 1 ? "shop" : "sales") : "payout",
     periodKind: run.periodKind,
     storesJson: JSON.stringify(names.map((scope) => scope.name)),
     startDate: run.startDate,
     endDate: run.endDate,
-    d1ImportEligible: run.periodKind === "month" ? 1 : 0,
+    d1ImportEligible: run.periodKind === "month" || (run.importsSales === 1 && run.importsPayout === 1) ? 1 : 0,
     actorId: "",
     actorEmail: run.actorEmail,
     createdAt: run.createdAt,
@@ -118,7 +120,7 @@ export async function recordCyberbizReportRun(
   const scopeIds = requestedScopeIds
     ? [...requestedScopeIds]
     : input.stores.map((name) => existingScopeRows.find((scope) => normalizeReportScopeName(scope.name) === normalizeReportScopeName(name))?.id).filter((scopeId): scopeId is string => !!scopeId);
-  const scopeKind = "store" as const;
+  const scopeKind = input.reportKind === "shop" ? "channel" as const : "store" as const;
 
   const missingScopes = requestedScopeIds
     ? input.stores.flatMap((name, index) => {
@@ -144,8 +146,8 @@ export async function recordCyberbizReportRun(
       // report_runs.source_type 也是 driver，不是報表種類。這支路徑只建立 CYBERBIZ
       // workflow run；蝦皮同樣寫 report_runs，但由 shopee-sales.ts 指定 source_type。
       sourceType: "cyberbiz",
-      importsSales: input.reportKind === "sales" ? 1 : 0,
-      importsPayout: input.reportKind === "payout" ? 1 : 0,
+      importsSales: input.reportKind !== "payout" ? 1 : 0,
+      importsPayout: input.reportKind !== "sales" ? 1 : 0,
       periodKind: input.periodKind,
       startDate: input.startDate,
       endDate: input.endDate,
@@ -170,10 +172,19 @@ export async function listCyberbizReportRuns(
   return listTargetRuns(db, reportKind, limit);
 }
 
+export async function listCyberbizUploadScopes(db: Database, kind: CyberbizReportRunKind) {
+  if (kind !== "shop") return listPayoutStores(db, { enabledOnly: true });
+  return (await listReportManagementScopes(db))
+    .filter((scope) => scope.id === SHOP_SCOPE_ID && scope.sourceType === "cyberbiz" && scope.scopeKind === "channel" && scope.active && !scope.archivedAt)
+    .map((scope) => ({ ...scope, externalName: "" }));
+}
+
 export async function latestCyberbizUploadRun(db: Database, kind: CyberbizReportRunKind): Promise<CyberbizReportRun | null> {
   const [run] = await db.select().from(reportRuns).where(and(
     sql`${reportRuns.requestId} LIKE 'cf-upload-%'`,
-    eq(kind === "sales" ? reportRuns.importsSales : reportRuns.importsPayout, 1),
+    eq(reportRuns.sourceType, "cyberbiz"),
+    eq(reportRuns.importsSales, kind === "payout" ? 0 : 1),
+    eq(reportRuns.importsPayout, kind === "sales" ? 0 : 1),
   )).orderBy(desc(reportRuns.createdAt), desc(sql`report_runs.rowid`)).limit(1);
   return run ? asCyberbizReportRun(db, run) : null;
 }

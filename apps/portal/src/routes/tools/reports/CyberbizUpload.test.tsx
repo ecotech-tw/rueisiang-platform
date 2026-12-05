@@ -108,6 +108,29 @@ describe("上傳報表頁的 CYBERBIZ 入口", () => {
     expect(host.querySelector('input[type="file"]')).toBeNull();
   });
 
+  it("只有官網權限也能上傳、預覽半月銷售與撥款，不誤稱半月只能存 Drive", async () => {
+    mocks.permissions = new Set(["tools:shop-report:run"]);
+    mocks.scopes = [{ id: "cyberbiz:channel:shop", name: "官網" }];
+    mocks.parse.mockResolvedValueOnce({ sheet: { cells: [], maxRow: 0 }, preview: {
+      kind: "shop", coverageStart: "2026-07-01", coverageEnd: "2026-07-15", revenueAmount: 1000, settlementAmount: 900,
+      items: [{ sku: "SOAP", productName: "香皂", quantity: 2, salesAmount: 1000 }], dailyPayouts: [{ businessDate: "2026-07-02", payoutAmount: 900 }],
+    } });
+    await mount();
+    expect(mocks.scopeKind).toBe("shop");
+    expect(host.textContent).toContain("不會確認 CYBERBIZ 帳款");
+    await chooseFile("shop.xlsx");
+    await submit();
+    expect(mocks.parse).toHaveBeenCalledWith(expect.objectContaining({ name: "shop.xlsx" }), "shop");
+    expect(host.textContent).toContain("半月撥款金額");
+    expect(host.textContent).toContain("NT$900");
+    expect(host.textContent).toContain("同一期");
+    expect(host.textContent).not.toContain("只會上傳 Drive，不會變更平台報表");
+    await submit();
+    expect(mocks.mutate).toHaveBeenCalledWith(expect.objectContaining({ scopeId: "cyberbiz:channel:shop", start: "2026-07-01", end: "2026-07-15" }), expect.any(Object));
+    await act(async () => root.render(<Tabs />));
+    expect(host.textContent).toContain("上傳報表");
+  });
+
   it("先解析預覽；確認才送原始檔排隊，不提前宣稱已匯入",  async () => {
     mocks.mutate.mockImplementation((_input, options) => options.onSuccess({ requestId: "cf-upload-test" }));
     await mount();

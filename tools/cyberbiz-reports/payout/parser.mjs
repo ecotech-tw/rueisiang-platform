@@ -205,7 +205,7 @@ export async function readSheet(filePath, { maxRows } = {}) {
  * 依工作表名稱讀。對帳表有四張表，靠位置抓遲早會抓錯——CYBERBIZ 只要調一次順序，
  * 錯的那份會照樣解析成功，只是數字全錯。
  */
-export async function readNamedSheets(filePath, names) {
+export async function readNamedSheets(filePath, names, { maxRows } = {}) {
   const entries = await readZipEntries(filePath);
   const paths = sheetPaths(entries);
   const shared = parseSharedStrings(entries.get("xl/sharedStrings.xml")?.toString("utf8"));
@@ -215,7 +215,7 @@ export async function readNamedSheets(filePath, names) {
     if (!target || !entries.has(target)) {
       throw new Error(`對帳表裡找不到工作表「${name}」，實際有：${[...paths.keys()].join("、") || "（無）"}`);
     }
-    result.set(name, readCells(entries.get(target).toString("utf8"), shared));
+    result.set(name, readCells(entries.get(target).toString("utf8"), shared, maxRows));
   }
   return result;
 }

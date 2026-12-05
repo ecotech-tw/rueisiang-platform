@@ -35,9 +35,8 @@ import { newPage, openBrowser, screenshot } from "../lib/browser.mjs";
 import { confirmStatement, downloadStatement, listStatements, login, loginOptions, openStatementCenter } from "../lib/cyberbiz.mjs";
 import { accessToken, uploadXlsx } from "../lib/drive.mjs";
 import { parseShopReport } from "./parser.mjs";
-
-const SHOP_SCOPE_ID = "cyberbiz:channel:shop";
-const SHOP_SCOPE_NAME = "官網";
+import { shopStatementFilename as statementFilename } from "../lib/shop-cells.mjs";
+import { ingestShopStatement as ingestStatement } from "../lib/shop-statement.mjs";
 
 function parseArgs(argv) {
   const args = {};
@@ -72,37 +71,6 @@ function monthRangeFromArgs(args) {
 function assertMonth(value, label) {
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(value)) throw new Error(`${label} 必須是 YYYY-MM：${value}`);
   return value;
-}
-
-function statementFilename(period) {
-  return `官網對帳單 ${period.start} ~ ${period.end}.xlsx`;
-}
-
-async function ingestStatement({ apiUrl, ingestToken, report }, fetcher = fetch) {
-  const response = await fetcher(`${apiUrl.replace(/\/$/, "")}/api/internal/cyberbiz-reports/shop-statement`, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-cyberbiz-report-token": ingestToken },
-    body: JSON.stringify({
-      scopeId: SHOP_SCOPE_ID,
-      scopeName: SHOP_SCOPE_NAME,
-      periodStart: report.period.start,
-      periodEnd: report.period.end,
-      settlementAmount: report.settlementAmount,
-      rows: report.items.map((item) => ({
-        sku: item.sku,
-        productName: item.productName,
-        category: item.category,
-        quantity: item.quantity,
-        salesAmount: item.salesAmount,
-      })),
-      dailyRows: report.dailyPayouts,
-    }),
-  });
-  const text = await response.text();
-  if (!response.ok) throw new Error(`匯入對帳單失敗（HTTP ${response.status}）：${text.slice(0, 300)}`);
-  const payload = text ? JSON.parse(text) : {};
-  if (!payload.result?.scopeId) throw new Error("平台沒有回傳有效的匯入結果。");
-  return payload.result;
 }
 
 async function main() {

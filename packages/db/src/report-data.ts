@@ -792,6 +792,8 @@ export async function insertReportSalesPeriod(
     periodEnd: string;
     reportRunId?: string;
     rows: readonly NewReportSalesPeriodRow[];
+    /** 官網對帳單同時帶每日淨入帳，與期間及月報必須同筆交易落地。 */
+    payoutRows?: readonly Pick<NewReportPayoutDaily, "businessDate" | "payoutAmount">[];
   },
 ): Promise<{ reportMonth: string; itemCount: number; salesAmount: number }> {
   type Statement = Parameters<Database["batch"]>[0][number];
@@ -805,7 +807,7 @@ export async function insertReportSalesPeriod(
     reportRunId: input.reportRunId,
     sourceType: "cyberbiz",
     importsSales: true,
-    importsPayout: false,
+    importsPayout: input.payoutRows !== undefined,
     scopeIds: [scopeId],
     startDate: periodStart,
     endDate: periodEnd,
@@ -864,42 +866,37 @@ export async function insertReportSalesPeriod(
   for (const chunk of chunks(periodRows, REPORT_SALES_WRITE_BATCH_SIZE)) {
     if (chunk.length) writes.push(db.insert(reportItemSalesPeriod).values(chunk));
   }
-  await db.batch(writes as [Statement, ...Statement[]]);
-
-  // 月報 = 該月各期間的總和。先讀出加總再寫，不用 INSERT … SELECT：raw run 不是
-  // D1 batch 收得下的 prepared statement，混進 batch 會在執行時炸掉。
-  const totals = await db.select({
+  // 不可在交易外讀加總：自動下載與手動上傳能並行，舊總額晚寫會蓋掉另一期。
+  // INSERT SELECT 交給 Drizzle 建成可 batch 的 statement，讓聚合讀到同筆交易內的期間快照。
+  const totals = db.select({
+    scopeId: sql<string>`${scopeId}`.as("scopeId"),
+    reportMonth: sql<string>`${reportMonth}`.as("reportMonth"),
     itemId: reportItemSalesPeriod.itemId,
-    grossQuantity: sum(reportItemSalesPeriod.grossQuantity).mapWith(Number),
-    returnQuantity: sum(reportItemSalesPeriod.returnQuantity).mapWith(Number),
-    netQuantity: sum(reportItemSalesPeriod.netQuantity).mapWith(Number),
-    salesAmount: sum(reportItemSalesPeriod.salesAmount).mapWith(Number),
+    recordOrigin: sql<"imported">`'imported'`.as("recordOrigin"),
+    reportRunId: sql<string>`${runId}`.as("reportRunId"),
+    grossQuantity: sum(reportItemSalesPeriod.grossQuantity).mapWith(Number).as("grossQuantity"),
+    returnQuantity: sum(reportItemSalesPeriod.returnQuantity).mapWith(Number).as("returnQuantity"),
+    netQuantity: sum(reportItemSalesPeriod.netQuantity).mapWith(Number).as("netQuantity"),
+    salesAmount: sum(reportItemSalesPeriod.salesAmount).mapWith(Number).as("salesAmount"),
+    updatedByEmail: sql<string>`''`.as("updatedByEmail"),
+    createdAt: sql<string>`CURRENT_TIMESTAMP`.as("createdAt"),
+    updatedAt: sql<string>`CURRENT_TIMESTAMP`.as("updatedAt"),
   }).from(reportItemSalesPeriod)
     .where(and(eq(reportItemSalesPeriod.scopeId, scopeId), eq(reportItemSalesPeriod.reportMonth, reportMonth)))
     .groupBy(reportItemSalesPeriod.itemId);
 
-  // 整批重建而不是逐列 upsert：某一期的某個 SKU 這次沒出現（更正檔少一列、商品
-  // 下架）時，upsert 不會把上一次的殘留清掉，月報就會多一筆憑空的錢。
-  const monthlyWrites: Statement[] = [db.delete(reportItemSalesMonthly).where(and(
+  // 整批重建才會移除更正檔已不存在的 SKU，且不可碰人工列。
+  writes.push(db.delete(reportItemSalesMonthly).where(and(
     eq(reportItemSalesMonthly.scopeId, scopeId),
     eq(reportItemSalesMonthly.reportMonth, reportMonth),
     eq(reportItemSalesMonthly.recordOrigin, "imported"),
-  ))];
-  const monthlyRows = totals.map((row) => ({
-    scopeId,
-    reportMonth,
-    itemId: row.itemId,
-    recordOrigin: "imported" as const,
-    reportRunId: runId,
-    grossQuantity: row.grossQuantity,
-    returnQuantity: row.returnQuantity,
-    netQuantity: row.netQuantity,
-    salesAmount: row.salesAmount,
-  }));
-  for (const chunk of chunks(monthlyRows, REPORT_SALES_WRITE_BATCH_SIZE)) {
-    if (chunk.length) monthlyWrites.push(db.insert(reportItemSalesMonthly).values(chunk));
+  )), db.insert(reportItemSalesMonthly).select(totals));
+  if (input.payoutRows !== undefined) {
+    writes.push(...reportPayoutWrites(db, input.payoutRows.map((row) => ({ ...row, scopeId })), runId, {
+      scopeId, startDate: periodStart, endDate: periodEnd,
+    }));
   }
-  await db.batch(monthlyWrites as [Statement, ...Statement[]]);
+  await db.batch(writes as [Statement, ...Statement[]]);
 
   return {
     reportMonth,
@@ -930,6 +927,16 @@ export async function insertReportPayoutDaily(
   });
   if (!targetId) return;
 
+  const writes = reportPayoutWrites(db, rows, targetId, replaceRange);
+  if (writes.length) await db.batch(writes as [typeof writes[number], ...typeof writes[number][]]);
+}
+
+function reportPayoutWrites(
+  db: Database,
+  rows: readonly NewReportPayoutDaily[],
+  reportRunId: string,
+  replaceRange?: { scopeId: string; startDate: string; endDate: string },
+) {
   type Statement = Parameters<Database["batch"]>[0][number];
   const writes: Statement[] = [];
   if (replaceRange) writes.push(db.delete(reportPayoutDaily).where(and(
@@ -938,11 +945,11 @@ export async function insertReportPayoutDaily(
     sql`${reportPayoutDaily.businessDate} >= ${replaceRange.startDate}`,
     sql`${reportPayoutDaily.businessDate} <= ${replaceRange.endDate}`,
   )));
-  const targetRows = rows.map((row) => ({ scopeId: row.scopeId, businessDate: row.businessDate, recordOrigin: "imported" as const, reportRunId: targetId, payoutAmount: row.payoutAmount }));
+  const targetRows = rows.map((row) => ({ scopeId: row.scopeId, businessDate: row.businessDate, recordOrigin: "imported" as const, reportRunId, payoutAmount: row.payoutAmount }));
   for (const chunk of chunks(targetRows, REPORT_PAYOUT_WRITE_BATCH_SIZE)) {
-    if (chunk.length) writes.push(db.insert(reportPayoutDaily).values(chunk).onConflictDoUpdate({ target: [reportPayoutDaily.scopeId, reportPayoutDaily.businessDate, reportPayoutDaily.recordOrigin], set: { reportRunId: targetId, payoutAmount: sql`excluded.payout_amount`, updatedAt: sql`CURRENT_TIMESTAMP` } }));
+    if (chunk.length) writes.push(db.insert(reportPayoutDaily).values(chunk).onConflictDoUpdate({ target: [reportPayoutDaily.scopeId, reportPayoutDaily.businessDate, reportPayoutDaily.recordOrigin], set: { reportRunId, payoutAmount: sql`excluded.payout_amount`, updatedAt: sql`CURRENT_TIMESTAMP` } }));
   }
-  if (writes.length) await db.batch(writes as [Statement, ...Statement[]]);
+  return writes;
 }
 
 type SalesGroupBy = Exclude<ReportGroupBy, "day">;

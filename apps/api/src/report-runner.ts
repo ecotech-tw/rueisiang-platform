@@ -1,3 +1,5 @@
+import { findCyberbizReportRun, type Database } from "@rueisiang/db";
+import { HTTPException } from "hono/http-exception";
 import type { Env } from "./env.js";
 
 const SHARED_MODE_HEADER = "x-report-runner-mode";
@@ -13,7 +15,7 @@ export interface CyberbizRunnerStore {
 export type CyberbizRunnerPayload =
   | {
     kind: "cyberbiz-upload";
-    reportKind: "payout" | "sales";
+    reportKind: "payout" | "sales" | "shop";
     requestId: string;
     start: string;
     end: string;
@@ -35,6 +37,7 @@ export type CyberbizRunnerPayload =
 
 export interface ReportRunnerJob {
   requestId: string;
+  kind?: string;
   status: string;
   error?: string;
   progress?: string;
@@ -127,6 +130,16 @@ export async function readContainerJob(env: Env, requestId: string): Promise<Rep
   if (response.status === 404) return null;
   const job = await response.json().catch(() => null) as ReportRunnerJob | null;
   if (!response.ok || !job) throw new Error(`報表 Container 狀態查詢失敗（HTTP ${response.status}）。`);
+  return job;
+}
+
+/** cf- 只識別執行環境，不是權限邊界；共享佇列裡也有官網與其他平台的工作。 */
+export async function readCyberbizContainerJob(env: Env, db: Database, requestId: string, kind: "sales" | "payout"): Promise<ReportRunnerJob | null> {
+  const run = await findCyberbizReportRun(db, requestId);
+  if (run && run.reportKind !== kind) throw new HTTPException(404, { message: "找不到這次報表的執行紀錄。" });
+  const job = await readContainerJob(env, requestId);
+  // 登入測試不建帳務 run，仍須由可信的 Runner 種類判斷，不能用缺少 DB 紀錄當成放行理由。
+  if (!run && job && job.kind !== "cyberbiz-login-probe") throw new HTTPException(404, { message: "找不到這次報表的執行紀錄。" });
   return job;
 }
 
