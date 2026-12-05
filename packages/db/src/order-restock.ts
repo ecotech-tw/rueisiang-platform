@@ -4,6 +4,7 @@ import { activityRow } from "./activity.js";
 import type { Database } from "./client.js";
 import { parseDbDate, toDbTimestamp } from "./db-timestamp.js";
 import { hasUnresolvedOrderRestock } from "./order-restock-state.js";
+import { readOutsideWmsRestockGuard } from "./order-restock-scope.js";
 import { activityEvents } from "./schema/activity.js";
 import { cyberbizWebhookEvents } from "./schema/crm.js";
 import { cyberbizOrderRestocks, type CyberbizOrderRestock, type OrderRestockMode, type OrderRestockState } from "./schema/cyberbiz-order-restocks.js";
@@ -82,12 +83,13 @@ function auditInsert(db: Database, row: CyberbizOrderRestock, actor?: { id: stri
   )));
 }
 
-async function finish(db: Database, row: CyberbizOrderRestock, patch: Partial<CyberbizOrderRestock>, actor?: { id: string; email: string }, expectedStates?: OrderRestockState[]) {
+async function finish(db: Database, row: CyberbizOrderRestock, patch: Partial<CyberbizOrderRestock>, actor?: { id: string; email: string }, expectedStates?: OrderRestockState[], guard?: SQL) {
   const next = { ...row, ...patch, updatedAt: toDbTimestamp() };
   const [updated] = await db.batch([
     db.update(cyberbizOrderRestocks).set({ ...patch, updatedAt: next.updatedAt }).where(and(
       eq(cyberbizOrderRestocks.id, row.id), inArray(cyberbizOrderRestocks.state, expectedStates ?? [row.state]),
       ...(expectedStates ? [] : [eq(cyberbizOrderRestocks.updatedAt, row.updatedAt)]),
+      ...(guard ? [guard] : []),
     )).returning(),
     // changes() 是同 batch 前一個 UPDATE 的結果，CAS 失敗不得留下虛假的完成稽核。
     auditInsert(db, next, actor, true),
@@ -218,6 +220,18 @@ async function runRestock(db: Database, initial: CyberbizOrderRestock, clients: 
     }).where(and(eq(cyberbizOrderRestocks.id, row.id), eq(cyberbizOrderRestocks.state, "pending"))).returning();
     if (!claimed.length) return;
     row = claimed[0]!;
+    const outsideGuard = !row.itemId ? await readOutsideWmsRestockGuard(db, row) : undefined;
+    if (outsideGuard) {
+      const [original] = row.phase === "cancel" ? await db.select().from(cyberbizOrderRestocks).where(and(
+        eq(cyberbizOrderRestocks.orderId, row.orderId), eq(cyberbizOrderRestocks.phase, "create"), eq(cyberbizOrderRestocks.variantId, row.variantId),
+      )) : [];
+      if (original?.mode === "apply" && !["skipped", "unchanged", "observed"].includes(original.state)) {
+        throw new ReviewRequired("原下單回補可能已執行，不能因品項已移出 WMS 而略過取消校正，須人工確認。");
+      }
+      const { changed } = await finish(db, row, { state: "skipped", reason: "未納入 WMS 庫存管理，不執行官網回補。" }, undefined, undefined, outsideGuard);
+      if (!changed) throw new ReviewRequired("提交略過前 WMS 列管範圍或工作狀態已變更，須人工確認。");
+      return;
+    }
     if (!row.itemId) throw new ReviewRequired("訂單款式未精確連結 WMS 公司倉，請確認商品／款式 ID，不以同 SKU 猜測。");
     if (row.mode === "apply" && await hasUnresolvedOrderRestock(db, row.itemId!, row.id)) {
       throw new ReviewRequired("同品項另有未確認回補，不以單張訂單覆蓋可能包含其他異動的庫存。");
