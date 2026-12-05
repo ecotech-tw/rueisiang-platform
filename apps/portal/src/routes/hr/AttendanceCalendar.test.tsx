@@ -35,6 +35,9 @@ let calls: string[];
 let gate: Promise<void> | undefined;
 let release: (() => void) | undefined;
 let failCalendar: boolean;
+let listGate: Promise<void> | undefined;
+let releaseList: (() => void) | undefined;
+let failList: boolean;
 const button = (label: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find((element) => element.textContent?.trim() === label)!;
 async function click(element: HTMLElement) { await act(async () => element.click()); }
 async function selectEmployee(value: string) {
@@ -54,11 +57,16 @@ beforeEach(() => {
   vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
   session.allowed = true;
   calls = []; gate = undefined; release = undefined; failCalendar = false;
+  listGate = undefined; releaseList = undefined; failList = false;
   client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   container = document.createElement("div"); document.body.append(container);
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost"); calls.push(url.pathname + url.search);
-    if (url.pathname.endsWith("/attendance-events")) return Response.json({ events: [], total: 0, page: 1, pageSize: 25 });
+    if (url.pathname.endsWith("/attendance-events")) {
+      if (listGate) await listGate;
+      if (failList) return Response.json({ error: "列表讀取失敗" }, { status: 500 });
+      return Response.json({ events: [], total: 0, page: 1, pageSize: 25 });
+    }
     if (url.pathname.endsWith("/attendance-calendar/employees")) return Response.json({ employees: [{ userId: "a", employeeNumber: "E1", name: "王小明" }, { userId: "b", employeeNumber: "E2", name: "李小華" }] });
     if (gate) await gate;
     if (failCalendar) return Response.json({ error: "月曆讀取失敗" }, { status: 500 });
@@ -66,7 +74,7 @@ beforeEach(() => {
   });
 });
 afterEach(async () => {
-  if (root) await act(async () => { release?.(); root!.unmount(); });
+  if (root) await act(async () => { release?.(); releaseList?.(); root!.unmount(); });
   root = undefined; client.clear(); container.remove(); vi.unstubAllGlobals(); notifyManager.setScheduler((callback) => setTimeout(callback, 0));
 });
 
@@ -99,6 +107,33 @@ describe("出勤月曆顯示", () => {
 });
 
 describe("出勤月曆互動與查詢隔離", () => {
+  it.each(["pending", "error"] as const)("列表 %s 時仍能切換並載入月曆，不依賴列表成功", async (state) => {
+    if (state === "pending") listGate = new Promise<void>((resolve) => { releaseList = resolve; });
+    else failList = true;
+    await mount();
+    expect(button("列表").getAttribute("aria-pressed")).toBe("true");
+    expect(button("月曆").disabled).toBe(false);
+    expect(container.textContent).toContain(state === "pending" ? "載入出勤列表中" : "列表讀取失敗");
+    if (state === "error") expect(button("重新載入列表")).toBeDefined();
+    await click(button("月曆"));
+    await selectEmployee("a");
+    expect(container.textContent).toContain("打卡 09:02–19:12");
+    expect(button("月曆").getAttribute("aria-pressed")).toBe("true");
+  });
+  it("列表失敗可直接重試並恢復，重試期間仍保留檢視切換", async () => {
+    failList = true;
+    await mount();
+    expect(container.textContent).toContain("列表讀取失敗");
+    failList = false;
+    listGate = new Promise<void>((resolve) => { releaseList = resolve; });
+    await click(button("重新載入列表"));
+    expect(container.textContent).toContain("載入出勤列表中");
+    expect(button("月曆").disabled).toBe(false);
+    await act(async () => { releaseList!(); });
+    expect(container.textContent).toContain("沒有符合條件的打卡紀錄");
+    expect(container.textContent).not.toContain("列表讀取失敗");
+    expect(calls.filter((url) => url.startsWith("/api/hr/attendance-events?"))).toHaveLength(2);
+  });
   it("保留列表入口；選人以前不請求月曆，點日顯示明細，圖層可切換", async () => {
     await mount();
     expect(button("列表").getAttribute("aria-pressed")).toBe("true");
