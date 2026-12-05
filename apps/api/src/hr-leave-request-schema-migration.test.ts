@@ -96,6 +96,23 @@ afterEach(() => {
 });
 
 describe("HR 請假申請 schema 修復 migration", () => {
+  it("計算模式採新增欄位，舊假單與 ledger 留在原算法且 trigger 不變", () => {
+    d1 = createTargetOnlyD1();
+    insertFixture();
+    d1.sqlite.exec("ALTER TABLE hr_leave_requests DROP COLUMN calculation_mode");
+    const triggers = () => d1!.sqlite.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='hr_leave_requests' ORDER BY name").all();
+    const before = triggers();
+    applyMigration("0266_nosy_hydra.sql");
+    expect(d1.sqlite.prepare("SELECT duration_minutes,calculation_mode FROM hr_leave_requests WHERE id='repair-request'").get())
+      .toEqual({ duration_minutes: 150, calculation_mode: "work_segments" });
+    expect(d1.sqlite.prepare("SELECT leave_request_id,delta_half_hours FROM hr_annual_leave_ledger WHERE id='repair-ledger'").get())
+      .toEqual({ leave_request_id: "repair-request", delta_half_hours: 1 });
+    expect(triggers()).toEqual(before);
+    expect(d1.sqlite.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    d1.sqlite.exec("UPDATE hr_leave_requests SET calculation_mode='elapsed' WHERE id='repair-request'");
+    expect(d1.sqlite.prepare("SELECT calculation_mode FROM hr_leave_requests WHERE id='repair-request'").get()).toEqual({ calculation_mode: "elapsed" });
+  });
+
   it("保留正確 schema 的時間與關聯，並修復被舊 migration 順序覆蓋的資料庫", () => {
     d1 = createTargetOnlyD1();
     insertFixture();

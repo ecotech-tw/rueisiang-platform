@@ -265,6 +265,8 @@ export const hrLeaveRequests = sqliteTable("hr_leave_requests", {
   startsOn: text("starts_on").notNull(),
   endsOn: text("ends_on").notNull(),
   durationMinutes: integer("duration_minutes").notNull(),
+  /** 舊單預設沿用工作區段，不能因員工設定或新版算法而重分配已核准時數。 */
+  calculationMode: text("calculation_mode", { enum: ["work_segments", "elapsed"] as const }).notNull().default("work_segments"),
   /** 請假提交時由所選假別凍結；不接受申請人自訂給薪比例。 */
   payRatePpm: integer("pay_rate_ppm").notNull().default(1_000_000),
   reason: text("reason").notNull().default(""),

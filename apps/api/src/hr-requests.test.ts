@@ -744,7 +744,7 @@ describe("HR 申請中心", () => {
     expect(edited.status, await edited.clone().text()).toBe(200);
     const approved = await request(`/hr/requests/leave/${id}/review`, "POST", { revision: 2, decision: "approved", comment: "核准" });
     expect(approved.status, await approved.clone().text()).toBe(200);
-    expect(d1.sqlite.prepare("SELECT duration_minutes FROM hr_leave_requests WHERE id=?").get(id)).toMatchObject({ duration_minutes: 180 });
+    expect(d1.sqlite.prepare("SELECT duration_minutes,calculation_mode FROM hr_leave_requests WHERE id=?").get(id)).toMatchObject({ duration_minutes: 180, calculation_mode: "elapsed" });
     const adminCreated = await request("/hr/requests/leave", "POST", { employeeUserId: "employee", leaveTypeId, startsAt: "2026-03-11T12:00", endsAt: "2026-03-11T13:00", reason: "無班日代登" });
     expect(adminCreated.status, await adminCreated.clone().text()).toBe(201);
   });
