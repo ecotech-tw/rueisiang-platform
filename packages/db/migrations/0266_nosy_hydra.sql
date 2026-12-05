@@ -1,0 +1,1 @@
+ALTER TABLE `hr_leave_requests` ADD `calculation_mode` text DEFAULT 'work_segments' NOT NULL;

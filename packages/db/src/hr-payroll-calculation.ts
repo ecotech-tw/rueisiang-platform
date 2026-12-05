@@ -98,7 +98,7 @@ function payrollFormulaTotal(parts: PayrollCalculationPart[], totalMinor: number
 const PAYROLL_DEMO_WARNING = "本版未計算勞健保扣款：員工尚未建立有效的加保版本。";
 const PAYROLL_RUN_NAME_MAX_LENGTH = 20;
 const PAYROLL_RUN_NAME_ELLIPSIS = "...";
-const PAYROLL_ENGINE_VERSION = "hr-payroll-demo-v9";
+const PAYROLL_ENGINE_VERSION = "hr-payroll-demo-v10";
 const displayName = hrEmployeeName;
 
 function shortenPayrollRunName(value: string): string {
@@ -400,18 +400,31 @@ function overlapDays(start: string, end: string, from: string, to: string | null
   return lower < upper ? dateRange(lower, upper) : [];
 }
 
-function scaleLeaveWorkdayBreakdown(breakdown: Map<string, HrLeaveWorkdayBreakdown>, storedDurationMinutes: number) {
+function scaleLeaveWorkdayBreakdown(breakdown: Map<string, HrLeaveWorkdayBreakdown>, storedDurationMinutes: number, capWorkMinutes = true) {
   const calculatedDurationMinutes = [...breakdown.values()].reduce((total, day) => total + day.workMinutes, 0);
   if (calculatedDurationMinutes <= 0) {
     if (storedDurationMinutes > 0) throw new HrError(409, "核准請假找不到可扣款的工作時段，請先確認請假期間的排班資料。 ");
     return breakdown;
   }
-  // durationMinutes 是核准時保存的總工時；排班可能在結算前被修改，不能把舊工時放大到超過目前任一天的標準工時。
+  // 舊單保留逐日工時上限；elapsed 新單不可逐張截斷，否則半薪假拆單會加倍扣款，改在同日合計後限制金額。
   const scale = Math.min(1, storedDurationMinutes / calculatedDurationMinutes);
   return new Map([...breakdown.entries()].map(([date, day]) => [date, {
     ...day,
-    workMinutes: Math.min(day.standardMinutes, day.workMinutes * scale),
+    workMinutes: capWorkMinutes ? Math.min(day.standardMinutes, day.workMinutes * scale) : day.workMinutes * scale,
   }] as const));
+}
+
+async function payrollLeavesForPeriod(db: Database, candidates: Array<typeof hrLeaveRequests.$inferSelect>, period: { start: string; end: string }, breakdowns: Map<string, Map<string, HrLeaveWorkdayBreakdown>>) {
+  const leaves: typeof candidates = [];
+  for (const leave of candidates) {
+    if (leave.calculationMode === "elapsed") {
+      const breakdown = scaleLeaveWorkdayBreakdown(await calculateHrLeaveWorkdayBreakdown(db, leave), leave.durationMinutes, false);
+      if (![...breakdown.keys()].some((date) => date >= period.start && date < period.end)) continue;
+      breakdowns.set(leave.id, breakdown);
+    }
+    leaves.push(leave);
+  }
+  return leaves;
 }
 
 function secondsBetween(start: string, end: string): number {
@@ -720,6 +733,13 @@ function payrollSnapshotsMatch(currentValue: string, savedValue: string) {
         delete saved[key];
       }
     }
+    // 新欄位的預設值不代表舊來源變動；真正改用 elapsed 仍必須被比對出來。
+    for (const snapshot of [current, saved]) {
+      if (Array.isArray(snapshot.leaves)) snapshot.leaves = snapshot.leaves.map((leave) => {
+        if (!leave || typeof leave !== "object" || Array.isArray(leave)) return leave;
+        return { calculationMode: "work_segments", ...leave };
+      });
+    }
     return comparablePayrollSnapshot(JSON.stringify(current)) === comparablePayrollSnapshot(JSON.stringify(saved));
   } catch {
     return comparablePayrollSnapshot(currentValue) === comparablePayrollSnapshot(savedValue);
@@ -819,7 +839,7 @@ async function getPayrollSourceSnapshot(db: Database, input: PayrollSourceSnapsh
     db.select().from(hrCompensationItems).where(sql`${hrCompensationItems.compensationVersionId} IN (SELECT id FROM hr_compensation_versions WHERE employment_id IN (${jsonArrayValues(employmentIds)}) AND voided_at IS NULL AND valid_from < ${input.period.end} AND (valid_to IS NULL OR valid_to > ${input.period.start}))`),
     db.select().from(hrInsuranceVersions).where(and(inJsonArray(hrInsuranceVersions.employmentId, employmentIds), sql`${hrInsuranceVersions.voidedAt} IS NULL`, sql`${hrInsuranceVersions.validFrom} < ${input.period.end}`, sql`(${hrInsuranceVersions.validTo} IS NULL OR ${hrInsuranceVersions.validTo} >= ${input.period.start})`)),
     listHrInsuranceContributionRulesForPeriod(db, input.period),
-    db.select().from(hrLeaveRequests).where(and(eq(hrLeaveRequests.status, "approved"), inJsonArray(hrLeaveRequests.employmentId, employmentIds), sql`${hrLeaveRequests.startsOn} < ${input.period.end}`, sql`${hrLeaveRequests.endsOn} > ${input.period.start}`)),
+    db.select().from(hrLeaveRequests).where(and(eq(hrLeaveRequests.status, "approved"), inJsonArray(hrLeaveRequests.employmentId, employmentIds), sql`(${hrLeaveRequests.startsOn} < ${input.period.end} OR (${hrLeaveRequests.calculationMode} = 'elapsed' AND ${hrLeaveRequests.startsOn} = ${input.period.end}))`, sql`${hrLeaveRequests.endsOn} > ${input.period.start}`)),
     db.select().from(hrAnnualLeaveEntitlements).where(sql`${hrAnnualLeaveEntitlements.employmentId} IN (${employmentValues})`),
     db.select().from(hrAnnualLeaveLedger).where(sql`${hrAnnualLeaveLedger.entitlementId} IN (SELECT id FROM hr_annual_leave_entitlements WHERE employment_id IN (${employmentValues}))`),
     db.select().from(hrMonthlyLeaveEntries).where(and(inJsonArray(hrMonthlyLeaveEntries.employmentId, employmentIds), sql`${hrMonthlyLeaveEntries.leaveDate} >= ${input.period.start}`, sql`${hrMonthlyLeaveEntries.leaveDate} < ${input.period.end}`)),
@@ -872,10 +892,18 @@ async function getPayrollSourceSnapshot(db: Database, input: PayrollSourceSnapsh
     savedGroupsByShift.set(key, groups);
   }
   const requiresTemplateGrouping = [...savedGroupsByShift.values()].some((groups) => groups.size > 1);
+  const leaveBreakdowns = new Map<string, Map<string, HrLeaveWorkdayBreakdown>>();
+  const periodLeaves = await payrollLeavesForPeriod(db, leaves, input.period, leaveBreakdowns);
+  // 新假單可能依賴前／後月班次；只保存本月班表及原假單不足以攔下跨月來源變更。
+  const elapsedLeaveBreakdowns = [...leaveBreakdowns].map(([id, days]) => ({
+    id,
+    days: [...days].map(([workDate, value]) => ({ workDate, ...value })).sort((left, right) => left.workDate.localeCompare(right.workDate)),
+  })).sort((left, right) => left.id.localeCompare(right.id));
   return stableJson({
     periodKey: input.period.periodKey,
     ...(requiresTemplateGrouping ? { scheduleAllocationGrouping: "template-v2", allocationWorkerStates: allocationWorkerRows } : {}),
-    employments, employeeProfiles, accountProfiles, attendanceSettings, compensations, compensationItems, insurance, insuranceRules, leaves,
+    employments, employeeProfiles, accountProfiles, attendanceSettings, compensations, compensationItems, insurance, insuranceRules, leaves: periodLeaves,
+    ...(elapsedLeaveBreakdowns.length ? { elapsedLeaveBreakdowns } : {}),
     annualLeaveEntitlements, annualLeaveLedger, monthlyLeaves, monthlyHourly, overtime, workerOvertime, clocks, allocationEmploymentStates, allocationClocks, scheduleVersions, calendarDays, calendarDayScopes,
     scheduleEntries: scheduleEntries.map(({ entry }) => entry),
     workerScheduleEntries: workerScheduleEntries.map(({ entry }) => entry),
@@ -1343,11 +1371,14 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
     sql`${hrWorkerCompensationVersions.validFrom} < ${period.end}`,
     sql`(${hrWorkerCompensationVersions.validTo} IS NULL OR ${hrWorkerCompensationVersions.validTo} > ${period.start})`,
   ));
-  const leaves = await db.select().from(hrLeaveRequests).where(and(
+  const leaveCandidates = await db.select().from(hrLeaveRequests).where(and(
     eq(hrLeaveRequests.status, "approved"),
-    sql`${hrLeaveRequests.startsOn} < ${period.end}`,
+    // 次月第一天凌晨的請假仍可能屬於本月最後一天的跨夜班。
+    sql`(${hrLeaveRequests.startsOn} < ${period.end} OR (${hrLeaveRequests.calculationMode} = 'elapsed' AND ${hrLeaveRequests.startsOn} = ${period.end}))`,
     sql`${hrLeaveRequests.endsOn} > ${period.start}`,
   ));
+  const leaveWorkdayBreakdowns = new Map<string, Map<string, HrLeaveWorkdayBreakdown>>();
+  const leaves = await payrollLeavesForPeriod(db, leaveCandidates, period, leaveWorkdayBreakdowns);
   const monthlyData = await listHrMonthlyEntriesForPayroll(db, period.start, period.end);
   const calendarDays = dateRange(period.start, period.end);
   const calendarSpecials = await resolveCalendarSpecials(db, calendarDays);
@@ -1816,7 +1847,6 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
   }
   await options.onProgress?.({ phase: "calculating_workers", expectedCount: expectedResultCount, completedCount: workerStatements.size });
 
-  const leaveWorkdayBreakdowns = new Map<string, Map<string, HrLeaveWorkdayBreakdown>>();
   for (const employee of employees) {
     const employmentDays = employmentDaysForPeriod(employee, period);
     const isFullPeriodEmployment = employmentDays.length === calendarDays.length;
@@ -1825,6 +1855,7 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
     const employeeAnnualLeaveSettlements = annualLeaveSettlements.filter((settlement) => settlement.employmentId === employee.employmentId);
     const lines: HrPayrollLineResult[] = [];
     let baseMinor = 0;
+    const basePaidByDate = new Map<string, number>();
     let specialAdjustmentMinor = 0;
     let typhoonStopMinor = 0;
     const baseCalculationParts = new Map<string, { payBasis: "monthly" | "daily" | "hourly"; baseAmountMinor: number; dayCount: number; hours: number; amountMinor: number; fullMonth: boolean; removedDailyBaseMinor: number }>();
@@ -1893,6 +1924,7 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
     for (const day of employmentDays) {
       const compensation = covering(employeeCompensations, day);
       if (!compensation) continue;
+      const priorBase = baseMinor + specialAdjustmentMinor + typhoonStopMinor;
       // 日薪依有效的已發布排班單位計算；特殊上班日則由明確套用資料保留計薪機會。
       if (compensation.payBasis === "daily" && !scheduledDates.has(day) && !specialDates.has(day) && !typhoonStopDateSet.has(day)) continue;
       const special = specialAssignments.find((item) => item.workDate === day);
@@ -1998,6 +2030,7 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
           baseCalculationParts.set(compensation.id, current);
         }
       }
+      basePaidByDate.set(day, Math.max(0, baseMinor + specialAdjustmentMinor + typhoonStopMinor - priorBase));
       const entry = monthlyData.hourly.find((item) => item.employmentId === employee.employmentId && item.workDate === day);
       const scheduledTyphoonHours = typhoonStop ? typhoonRowsForDay.reduce((sum, row) => sum + scheduledHours(row) * (scheduleAllocations.find((allocation) => allocation.row.id === row.id)?.detail.allocatedUnits ?? 1), 0) : 0;
       const entryHours = entry && !entry.noWork ? entry.hoursHalfUnits / 2 : 0;
@@ -2364,6 +2397,7 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
       }
     } else {
       // 舊 hr_leave_requests 只作歷史相容；新月份資料存在時不與人工登記重複扣款。
+      const deductionByDate = new Map<string, number>();
       for (const leave of deductibleLeaves) {
         let breakdown = leaveWorkdayBreakdowns.get(leave.id);
         if (!breakdown) {
@@ -2373,24 +2407,32 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
             endsAt: leave.endsAt,
             startsOn: leave.startsOn,
             endsOn: leave.endsOn,
+            calculationMode: leave.calculationMode,
           });
-          breakdown = scaleLeaveWorkdayBreakdown(calculated, leave.durationMinutes);
+          breakdown = scaleLeaveWorkdayBreakdown(calculated, leave.durationMinutes, leave.calculationMode !== "elapsed");
           leaveWorkdayBreakdowns.set(leave.id, breakdown);
         }
-        for (const day of overlapDays(period.start, period.end, leave.startsOn, leave.endsOn)) {
-          if (!employmentDaySet.has(day)) continue;
-          const dayBreakdown = breakdown.get(day);
-          if (!dayBreakdown || dayBreakdown.workMinutes <= 0 || dayBreakdown.standardMinutes <= 0) continue;
+        for (const [day, dayBreakdown] of breakdown) {
+          if (day < period.start || day >= period.end || !employmentDaySet.has(day)) continue;
+          if (leave.calculationMode !== "elapsed" && (day < leave.startsOn || day >= leave.endsOn)) continue;
+          if (dayBreakdown.workMinutes <= 0 || dayBreakdown.standardMinutes <= 0) continue;
           const compensation = covering(employeeCompensations, day);
           if (!compensation) continue;
           const daily = compensation.payBasis === "monthly"
             ? Math.floor(compensation.baseAmountMinor / monthlyDivisorDays)
             : compensation.payBasis === "daily" ? compensation.baseAmountMinor : Math.round(compensation.baseAmountMinor * dayBreakdown.standardMinutes / 60);
-          const amount = Math.floor(daily * dayBreakdown.workMinutes / dayBreakdown.standardMinutes * (PPM - leave.payRatePpm) / PPM);
+          const rawAmount = Math.floor(daily * dayBreakdown.workMinutes / dayBreakdown.standardMinutes * (PPM - leave.payRatePpm) / PPM);
+          const deducted = deductionByDate.get(day) ?? 0;
+          // 日／時薪未曾給付的本薪不能再扣；月薪沿用一日日薪上限，跨假單共同使用。
+          const dailyLimit = compensation.payBasis === "monthly" ? daily : Math.min(daily, basePaidByDate.get(day) ?? 0);
+          const remaining = Math.max(0, dailyLimit - deducted);
+          const amount = Math.min(rawAmount, remaining);
+          deductionByDate.set(day, deducted + amount);
           leaveDeduction += amount;
           if (amount > 0) {
-            addLeaveHours(leave.leaveType, dayBreakdown.workMinutes);
-            leaveCalculationParts.push({ formula: `floor(${leave.leaveType} ${day}：${payrollFormulaMoney(daily)} × ${payrollFormulaHours(dayBreakdown.workMinutes / 60)} 小時 ÷ ${payrollFormulaHours(dayBreakdown.standardMinutes / 60)} 小時 × ${payrollFormulaPercent(PPM - leave.payRatePpm)})`, amountMinor: amount });
+            addLeaveHours(leave.leaveType, dayBreakdown.workMinutes * amount / rawAmount);
+            const formula = `floor(${leave.leaveType} ${day}：${payrollFormulaMoney(daily)} × ${payrollFormulaHours(dayBreakdown.workMinutes / 60)} 小時 ÷ ${payrollFormulaHours(dayBreakdown.standardMinutes / 60)} 小時 × ${payrollFormulaPercent(PPM - leave.payRatePpm)})`;
+            leaveCalculationParts.push({ formula: amount < rawAmount ? `min(${formula}, 當日剩餘可扣 ${payrollFormulaMoney(remaining)})` : formula, amountMinor: amount });
           }
         }
       }

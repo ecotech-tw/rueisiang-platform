@@ -216,22 +216,38 @@ function calculateScheduledWorkdayBreakdown(rows: LeaveScheduleRow[], startsAt: 
 }
 
 async function loadWorkdaySchedules(db: Database, employmentId: string, startsOn: string, endsOn: string) {
-  const [setting] = await db.select({ attendanceMode: hrEmploymentAttendanceSettings.attendanceMode })
+  const [setting] = await db.select({ attendanceMode: hrEmploymentAttendanceSettings.attendanceMode, personKind: hrEmployments.personKind })
     .from(hrEmploymentAttendanceSettings)
+    .innerJoin(hrEmployments, eq(hrEmployments.id, hrEmploymentAttendanceSettings.employmentId))
     .where(eq(hrEmploymentAttendanceSettings.employmentId, employmentId))
     .limit(1);
   const schedules = await listPublishedLeaveSchedules(db, employmentId, startsOn, endsOn);
-  return { schedules, scheduled: schedules.length > 0 || setting?.attendanceMode === "scheduled" };
+  return {
+    schedules,
+    scheduled: schedules.length > 0 || setting?.attendanceMode === "scheduled",
+    elapsedLeave: setting?.personKind === "employee" && setting.attendanceMode === "scheduled",
+  };
 }
 
-async function calculateLeaveWorkdayBreakdown(db: Database, employmentId: string, startsAt: number, endsAt: number, startsOn: string, endsOn: string) {
-  const { schedules, scheduled } = await loadWorkdaySchedules(db, employmentId, startsOn, endsOn);
+/** 申請與月統計依日曆切時數；薪資的班次歸屬日另行處理。 */
+function calculateElapsedLeaveBreakdown(startsAt: number, endsAt: number, startsOn: string, endsOn: string) {
+  return new Map(datesBetween(startsOn, endsOn).map((date) => [date, {
+    workMinutes: overlapMinutes(startsAt, endsAt, canonicalTaipeiTime(date, "00:00:00", "請假日期"), canonicalTaipeiTime(nextTaipeiDate(date), "00:00:00", "請假日期")),
+    standardMinutes: 8 * 60,
+  }]));
+}
+
+type LeaveCalculationMode = typeof hrLeaveRequests.$inferSelect.calculationMode;
+
+async function calculateLeaveWorkdayBreakdown(db: Database, employmentId: string, startsAt: number, endsAt: number, startsOn: string, endsOn: string, calculationMode?: LeaveCalculationMode) {
+  const { schedules, scheduled, elapsedLeave } = await loadWorkdaySchedules(db, employmentId, startsOn, endsOn);
+  if (calculationMode === "elapsed" || calculationMode === undefined && elapsedLeave) return calculateElapsedLeaveBreakdown(startsAt, endsAt, startsOn, endsOn);
   if (scheduled) return calculateScheduledWorkdayBreakdown(schedules, startsAt, endsAt);
   return calculateStandardWorkdayBreakdown(startsAt, endsAt, startsOn, endsOn);
 }
 
 /**
- * 加班的預設起算點與請假時數讀同一份「當天排到幾點」，兩邊對班表的解讀才不會漂移。
+ * 加班的預設起算點仍以「當天排到幾點」為準，不受請假可脫離班表申請的規則影響。
  * 排班制沒有班次的日子不會出現在結果裡；一般辦公沒有逐日班表時沿用公司標準下班時間。
  */
 export async function listHrWorkdayEnds(db: Database, employmentId: string, startsOn: string, endsOn: string) {
@@ -248,19 +264,52 @@ export async function listHrWorkdayEnds(db: Database, employmentId: string, star
   return ends;
 }
 
-export async function calculateHrLeaveWorkdayBreakdown(db: Database, input: { employmentId: string; startsAt: string; endsAt: string; startsOn: string; endsOn: string }) {
-  return calculateLeaveWorkdayBreakdown(
-    db,
-    input.employmentId,
-    stamp(input.startsAt, "請假開始時間"),
-    stamp(input.endsAt, "請假結束時間"),
-    input.startsOn,
-    input.endsOn,
-  );
+/** 新單的薪資分攤保留班次 workDate；只有班外時段才按日曆日分配，不能拿隔天的短班當夜班分母。 */
+function calculateElapsedPayrollBreakdown(schedules: LeaveScheduleRow[], startsAt: number, endsAt: number, startsOn: string, endsOn: string) {
+  const windows = schedules.map((row) => ({ ...scheduleWindow(row), workDate: row.workDate }))
+    .sort((left, right) => left.scheduleStart - right.scheduleStart || left.workDate.localeCompare(right.workDate));
+  const standardByDate = new Map<string, number>();
+  for (const window of windows) standardByDate.set(window.workDate, (standardByDate.get(window.workDate) ?? 0) + window.standardMinutes);
+  const breakdown = new Map<string, HrLeaveWorkdayBreakdown>();
+  const add = (date: string, minutes: number) => {
+    if (minutes <= 0) return;
+    const current = breakdown.get(date) ?? { workMinutes: 0, standardMinutes: standardByDate.get(date) ?? 8 * 60 };
+    current.workMinutes += minutes;
+    breakdown.set(date, current);
+  };
+  let remaining: Array<[number, number]> = [[startsAt, endsAt]];
+  for (const window of windows) {
+    const next: Array<[number, number]> = [];
+    for (const [start, end] of remaining) {
+      const from = Math.max(start, window.scheduleStart);
+      const to = Math.min(end, window.scheduleEnd);
+      if (to <= from) { next.push([start, end]); continue; }
+      add(window.workDate, (to - from) / 60_000);
+      if (start < from) next.push([start, from]);
+      if (to < end) next.push([to, end]);
+    }
+    remaining = next;
+  }
+  for (const date of datesBetween(startsOn, endsOn)) {
+    const dayStart = canonicalTaipeiTime(date, "00:00:00", "請假日期");
+    const dayEnd = canonicalTaipeiTime(nextTaipeiDate(date), "00:00:00", "請假日期");
+    for (const [start, end] of remaining) add(date, overlapMinutes(start, end, dayStart, dayEnd));
+  }
+  return breakdown;
 }
 
-async function calculateLeaveWorkMinutes(db: Database, employmentId: string, startsAt: number, endsAt: number, startsOn: string, endsOn: string) {
-  const breakdown = await calculateLeaveWorkdayBreakdown(db, employmentId, startsAt, endsAt, startsOn, endsOn);
+export async function calculateHrLeaveWorkdayBreakdown(db: Database, input: { employmentId: string; startsAt: string; endsAt: string; startsOn: string; endsOn: string; calculationMode?: LeaveCalculationMode }) {
+  const start = stamp(input.startsAt, "請假開始時間");
+  const end = stamp(input.endsAt, "請假結束時間");
+  if (input.calculationMode === "elapsed") {
+    const schedules = await listPublishedLeaveSchedules(db, input.employmentId, input.startsOn, input.endsOn);
+    return calculateElapsedPayrollBreakdown(schedules, start, end, input.startsOn, input.endsOn);
+  }
+  return calculateLeaveWorkdayBreakdown(db, input.employmentId, start, end, input.startsOn, input.endsOn, "work_segments");
+}
+
+async function calculateLeaveWorkMinutes(db: Database, employmentId: string, startsAt: number, endsAt: number, startsOn: string, endsOn: string, calculationMode: LeaveCalculationMode) {
+  const breakdown = await calculateLeaveWorkdayBreakdown(db, employmentId, startsAt, endsAt, startsOn, endsOn, calculationMode);
   return [...breakdown.values()].reduce((total, day) => total + day.workMinutes, 0);
 }
 
@@ -294,12 +343,14 @@ async function resolveLeaveInterval(db: Database, input: HrLeaveDurationInput) {
     ? await db.select({ leaveKind: hrLeaveTypes.leaveKind }).from(hrLeaveTypes).where(eq(hrLeaveTypes.id, input.leaveTypeId)).limit(1)
     : [];
   const isGrantLeave = leaveType?.leaveKind === "grant";
-  const durationMinutes = await calculateLeaveWorkMinutes(db, employmentId, stamp(normalized.startsAt, "請假開始時間"), stamp(normalized.endsAt, "請假結束時間"), normalized.startsOn, normalized.endsOn);
+  const { elapsedLeave } = await loadWorkdaySchedules(db, employmentId, normalized.startsOn, normalized.endsOn);
+  const calculationMode: LeaveCalculationMode = elapsedLeave ? "elapsed" : "work_segments";
+  const durationMinutes = elapsedLeave ? normalized.durationMinutes : await calculateLeaveWorkMinutes(db, employmentId, stamp(normalized.startsAt, "請假開始時間"), stamp(normalized.endsAt, "請假結束時間"), normalized.startsOn, normalized.endsOn, calculationMode);
   const unit = isGrantLeave ? 60 : HALF_HOUR_MINUTES;
   if (!Number.isSafeInteger(durationMinutes) || durationMinutes < unit || durationMinutes % unit !== 0) {
-    throw new HrError(400, isGrantLeave ? "額度發放假別請假時數必須是 1 小時的整數倍，且至少 1 小時。" : "請假時數必須依工作日、班表與休息時間計算為 0.5 小時的倍數，且至少 0.5 小時。 ");
+    throw new HrError(400, isGrantLeave ? "額度發放假別請假時數必須是 1 小時的整數倍，且至少 1 小時。" : "請假時數必須是 0.5 小時的倍數，且至少 0.5 小時。 ");
   }
-  return { employmentId, interval: { ...normalized, durationMinutes } };
+  return { employmentId, interval: { ...normalized, durationMinutes, calculationMode } };
 }
 
 export async function calculateHrLeaveDuration(db: Database, input: HrLeaveDurationInput) {
@@ -341,8 +392,8 @@ export interface HrLeaveEndInput {
 }
 
 /**
- * 「從幾點開始請幾小時」反推結束時間。請假時數只算工作時間，所以不能在前端用開始時間直接加：
- * 跨午休、跨班次或跨日時，結束時間會比「開始＋時數」晚。
+ * 「從幾點開始請幾小時」反推結束時間。排班制正式員工直接加上時數；
+ * 其他員工仍依工作區段換算，跨午休、跨班次或跨日時可能延後結束。
  */
 export async function calculateHrLeaveEnd(db: Database, input: HrLeaveEndInput) {
   const startMs = stamp(input.startsAt, "請假開始時間");
@@ -354,11 +405,18 @@ export async function calculateHrLeaveEnd(db: Database, input: HrLeaveEndInput) 
   if (!Number.isSafeInteger(input.durationMinutes) || input.durationMinutes < unit || input.durationMinutes % unit !== 0) {
     throw new HrError(400, isGrantLeave ? "額度發放假別請假時數必須是 1 小時的整數倍，且至少 1 小時。" : "請假時數必須是 0.5 小時的倍數，且至少 0.5 小時。");
   }
+  if (input.durationMinutes > MAX_LEAVE_MINUTES) throw new HrError(400, "請假期間不可超過 31 天。 ");
   const limitMs = startMs + MAX_LEAVE_MINUTES * 60_000;
   const startsOn = formatTaipeiDate(startMs);
   const endsOn = nextTaipeiDate(formatTaipeiDate(limitMs));
   const employmentId = await ensureEmploymentForPeriod(db, input.employeeUserId, startsOn, endsOn);
-  const { schedules } = await loadWorkdaySchedules(db, employmentId, startsOn, endsOn);
+  const { schedules, elapsedLeave } = await loadWorkdaySchedules(db, employmentId, startsOn, endsOn);
+  if (elapsedLeave) {
+    return calculateHrLeaveDuration(db, {
+      ...input,
+      endsAt: new Date(startMs + input.durationMinutes * 60_000).toISOString().slice(0, 19).replace("T", " "),
+    });
+  }
   // 正向算法是看「請假區間內」有沒有班表來決定用班表還是標準工時，而區間要先有結束時間才知道。
   // 所以兩種都推一次，只留正向驗算後時數相符的，再取最早結束的那個：
   // 31 天內零星的一筆班次不會把結束時間拉到那一天，排班制也不會被標準工時多拖到隔天早上。
@@ -458,7 +516,7 @@ export async function listHrSelfAnnualLeave(db: Database, employeeUserId: string
     }));
 }
 
-type ApprovedLeaveSpan = { employmentId: string; startsAt: string; endsAt: string; startsOn: string; endsOn: string; durationMinutes: number };
+type ApprovedLeaveSpan = { employmentId: string; startsAt: string; endsAt: string; startsOn: string; endsOn: string; durationMinutes: number; calculationMode: LeaveCalculationMode };
 
 /** 依權重把總量切成 unit 的整數倍，餘數給小數部分最大的幾份；總和一定等於 total，不會出現負值。 */
 function splitByWeight(total: number, unit: number, weights: readonly number[]) {
@@ -487,7 +545,7 @@ async function leaveMinutesByMonth(db: Database, leave: ApprovedLeaveSpan) {
   try {
     const lastDate = shiftTaipeiDate(leave.endsOn, -1);
     if (firstMonth === lastDate.slice(0, 7) || !leave.startsAt) return wholeInFirstMonth;
-    const breakdown = await calculateLeaveWorkdayBreakdown(db, leave.employmentId, stamp(leave.startsAt, "請假開始時間"), stamp(leave.endsAt, "請假結束時間"), leave.startsOn, leave.endsOn);
+    const breakdown = await calculateLeaveWorkdayBreakdown(db, leave.employmentId, stamp(leave.startsAt, "請假開始時間"), stamp(leave.endsAt, "請假結束時間"), leave.startsOn, leave.endsOn, leave.calculationMode);
     for (const [workDate, day] of breakdown) {
       if (day.workMinutes <= 0) continue;
       // 班表的 workDate 是班次起算日：跨夜班會落在請假開始的前一天，不夾回請假區間的話，
@@ -528,6 +586,7 @@ export async function getHrSelfLeaveMonths(db: Database, employeeUserId: string,
     leaveTypeId: hrLeaveRequests.leaveTypeId,
     leaveTypeSnapshot: hrLeaveRequests.leaveType,
     leaveTypeName: hrLeaveTypes.name,
+    calculationMode: hrLeaveRequests.calculationMode,
     startsAt: hrLeaveRequests.startsAt,
     endsAt: hrLeaveRequests.endsAt,
     startsOn: hrLeaveRequests.startsOn,
@@ -651,8 +710,8 @@ export async function createHrLeaveRequest(db: Database, input: HrLeaveRequestIn
       )`), sql` AND `)}`
     : sql``;
   const requestStatement = sql`INSERT INTO hr_leave_requests
-      (id, employment_id, leave_type_id, leave_type, status, approver_user_id, starts_at, ends_at, starts_on, ends_on, duration_minutes, pay_rate_ppm, reason, reviewed_by, reviewed_at, review_comment, created_by)
-      SELECT ${id}, ${employmentId}, ${leaveType.id}, ${leaveType.name}, ${status}, ${approverUserId}, ${interval.startsAt}, ${interval.endsAt}, ${interval.startsOn}, ${interval.endsOn}, ${interval.durationMinutes}, ${payRatePpm}, ${input.reason.trim()}, ${autoApprove ? actor.id : null}, ${autoApprove ? sql`CURRENT_TIMESTAMP` : sql`NULL`}, ${reviewComment}, ${actor.id}
+      (id, employment_id, leave_type_id, leave_type, status, approver_user_id, starts_at, ends_at, starts_on, ends_on, duration_minutes, calculation_mode, pay_rate_ppm, reason, reviewed_by, reviewed_at, review_comment, created_by)
+      SELECT ${id}, ${employmentId}, ${leaveType.id}, ${leaveType.name}, ${status}, ${approverUserId}, ${interval.startsAt}, ${interval.endsAt}, ${interval.startsOn}, ${interval.endsOn}, ${interval.durationMinutes}, ${interval.calculationMode}, ${payRatePpm}, ${input.reason.trim()}, ${autoApprove ? actor.id : null}, ${autoApprove ? sql`CURRENT_TIMESTAMP` : sql`NULL`}, ${reviewComment}, ${actor.id}
       WHERE EXISTS (
         SELECT 1 FROM hr_employments AS current_employment
         WHERE current_employment.id=${employmentId}
@@ -727,7 +786,7 @@ export async function updateHrLeaveRequest(db: Database, id: string, input: HrLe
   const update = sql`UPDATE hr_leave_requests SET
     leave_type_id=${leaveType.id}, leave_type=${leaveType.name}, pay_rate_ppm=${leaveType.defaultPayRatePpm},
     starts_at=${resolved.interval.startsAt}, ends_at=${resolved.interval.endsAt}, starts_on=${resolved.interval.startsOn}, ends_on=${resolved.interval.endsOn},
-    duration_minutes=${resolved.interval.durationMinutes}, reason=${input.reason.trim()},
+    duration_minutes=${resolved.interval.durationMinutes}, calculation_mode=${resolved.interval.calculationMode}, reason=${input.reason.trim()},
     reviewed_by=NULL, reviewed_at=NULL, review_comment=NULL, revision=${nextRevision}
     WHERE id=${id} AND employment_id=${current.employmentId} AND status='pending' AND revision=${input.revision}
       AND NOT EXISTS (

@@ -22,8 +22,8 @@ async function request(path: string, method = "GET", payload?: Record<string, un
   }), { DB: d1, AUTH_SESSION_SECRET: SECRET, GOOGLE_OAUTH_CLIENT_ID: "test", GOOGLE_OAUTH_CLIENT_SECRET: "test" } as never);
 }
 
-async function assignEmployee() {
-  const response = await request("/hr/employees", "POST", { userId: "employee", legalName: "申請員工", employeeNumber: "E-REQUEST", position: "一般職員", serviceStartOn: "2026-01-01" });
+async function assignEmployee(attendanceMode: "general" | "scheduled" = "general") {
+  const response = await request("/hr/employees", "POST", { userId: "employee", legalName: "申請員工", employeeNumber: "E-REQUEST", position: "一般職員", serviceStartOn: "2026-01-01", attendanceMode });
   expect(response.status, await response.clone().text()).toBe(201);
 }
 
@@ -660,7 +660,7 @@ describe("HR 申請中心", () => {
     expect((await afterCancel.json() as { requests: Array<{ request: { id: string; status: string } }> }).requests.find((item) => item.request.id === requestId)?.request.status).toBe("cancelled");
   });
 
-  it("時數反推結束時間：排班制照班次與無薪休息走，零星班次不會把一般辦公的結束時間拉走", async () => {
+  it("一般辦公的時數反推保留班次與無薪休息規則，零星班次不會把結束時間拉走", async () => {
     await assignEmployee();
     const end = async (startsAt: string, durationMinutes: number) => {
       const response = await request("/hr/me/leave-end", "POST", { startsAt, durationMinutes }, employeeCookie);
@@ -702,6 +702,70 @@ describe("HR 申請中心", () => {
     expect(overlapping).toMatchObject({ status: 200, endsAt: "2026-03-20 09:30:00", durationMinutes: 570 });
     const forward = await request("/hr/me/leave-duration", "POST", { startsAt: "2026-03-20T09:00", endsAt: "2026-03-20T17:30" }, employeeCookie);
     expect((await forward.json() as { durationMinutes: number }).durationMinutes).toBe(570);
+  });
+
+  it.each([false, true])("排班制正式員工直接按起訖計假，不受午休、班次或有無班表限制（有班表：%s）", async (published) => {
+    await assignEmployee("scheduled");
+    const db = createDatabase(d1 as never);
+    const [employment] = await db.select({ id: hrEmployments.id }).from(hrEmployments);
+    if (published) {
+      await db.insert(scopes).values({ id: "elapsed-scope", sourceType: "manual", scopeKind: "store", name: "計假櫃點", normalizedName: "計假櫃點" });
+      await db.insert(hrShiftTemplates).values({ id: "elapsed-shift", code: "elapsed-shift", name: "計假班別", createdBy: "admin" });
+      await db.insert(hrShiftVersions).values({ id: "elapsed-shift-v1", shiftTemplateId: "elapsed-shift", dayType: "weekday", versionNumber: 1, startSecond: 11 * 3600, endSecond: 20 * 3600, standardMinutes: 480, breakMinutes: 60, createdBy: "admin" });
+      await db.insert(hrScheduleVersions).values({ id: "elapsed-schedule", periodStart: "2026-03-01", periodEnd: "2026-04-01", versionNumber: 1, status: "published", submittedBy: "admin", approvedBy: "admin" });
+      await db.insert(hrScheduleEntries).values({ id: "elapsed-entry", scheduleVersionId: "elapsed-schedule", employmentId: employment!.id, scopeId: "elapsed-scope", shiftVersionId: "elapsed-shift-v1", workDate: "2026-03-10", startsAt: "2026-03-10 11:00:00", endsAt: "2026-03-10 20:00:00", standardMinutes: 480, breakMinutes: 60, createdBy: "admin" });
+    }
+    for (const [startsAt, endsAt, durationMinutes] of [
+      ["2026-03-10T11:30", "2026-03-10T13:30", 120],
+      ["2026-03-10T12:00", "2026-03-10T13:00", 60],
+      ["2026-03-10T19:00", "2026-03-10T21:00", 120],
+      ["2026-03-11T23:30", "2026-03-12T01:00", 90],
+    ] as const) {
+      const duration = await request("/hr/me/leave-duration", "POST", { startsAt, endsAt }, employeeCookie);
+      expect(duration.status, await duration.clone().text()).toBe(200);
+      expect(await duration.json()).toMatchObject({ durationMinutes });
+      const end = await request("/hr/me/leave-end", "POST", { startsAt, durationMinutes }, employeeCookie);
+      expect(end.status, await end.clone().text()).toBe(200);
+      const forward = await request("/hr/me/leave-duration", "POST", { startsAt, endsAt }, employeeCookie);
+      expect(await end.json()).toEqual(await forward.json());
+    }
+    for (const durationMinutes of [0, 45, 44_670, Number.MAX_SAFE_INTEGER]) {
+      expect((await request("/hr/me/leave-end", "POST", { startsAt: "2026-03-10T12:00", durationMinutes }, employeeCookie)).status).toBe(400);
+    }
+    const maximum = await request("/hr/me/leave-end", "POST", { startsAt: "2026-03-10T12:00", durationMinutes: 44_640 }, employeeCookie);
+    expect(maximum.status, await maximum.clone().text()).toBe(200);
+    expect(await maximum.json()).toMatchObject({ endsAt: "2026-04-10 04:00:00", durationMinutes: 44_640 });
+    const leaveType = await request("/hr/leave-types", "POST", { name: "排班直接計假", defaultPayRatePpm: 1_000_000 });
+    const leaveTypeId = (await leaveType.json() as { id: string }).id;
+    const created = await request("/hr/me/leave-requests", "POST", { leaveTypeId, startsAt: "2026-03-10T11:30", endsAt: "2026-03-10T13:30", reason: "跨午休" }, employeeCookie);
+    expect(created.status, await created.clone().text()).toBe(201);
+    const id = (await created.json() as { id: string }).id;
+    const edited = await request(`/hr/me/leave-requests/${id}`, "PATCH", { leaveTypeId, startsAt: "2026-03-10T12:00", endsAt: "2026-03-10T15:00", reason: "更新跨午休", revision: 1 }, employeeCookie);
+    expect(edited.status, await edited.clone().text()).toBe(200);
+    const approved = await request(`/hr/requests/leave/${id}/review`, "POST", { revision: 2, decision: "approved", comment: "核准" });
+    expect(approved.status, await approved.clone().text()).toBe(200);
+    expect(d1.sqlite.prepare("SELECT duration_minutes,calculation_mode FROM hr_leave_requests WHERE id=?").get(id)).toMatchObject({ duration_minutes: 180, calculation_mode: "elapsed" });
+    const adminCreated = await request("/hr/requests/leave", "POST", { employeeUserId: "employee", leaveTypeId, startsAt: "2026-03-11T12:00", endsAt: "2026-03-11T13:00", reason: "無班日代登" });
+    expect(adminCreated.status, await adminCreated.clone().text()).toBe(201);
+  });
+
+  it("未排班的正式員工特休跨午休仍扣完整額度，跨月統計保存總時數", async () => {
+    await assignEmployee("scheduled");
+    const employment = d1.sqlite.prepare("SELECT id FROM hr_employments WHERE employee_user_id=?").get("employee") as { id: string };
+    const compensation = await request(`/hr/employments/${employment.id}/compensation`, "POST", { validFrom: "2026-01-01", payBasis: "monthly", baseAmountMinor: 3_600_000, note: "特休年資起算" });
+    expect(compensation.status, await compensation.clone().text()).toBe(201);
+    const leaveType = await request("/hr/leave-types", "POST", { name: "排班特休", leaveKind: "annual", defaultPayRatePpm: 1_000_000 });
+    const leaveTypeId = (await leaveType.json() as { id: string }).id;
+    const created = await request("/hr/me/leave-requests", "POST", { leaveTypeId, startsAt: "2026-08-31T11:00", endsAt: "2026-08-31T14:00", reason: "未排班跨午休特休" }, employeeCookie);
+    expect(created.status, await created.clone().text()).toBe(201);
+    const id = (await created.json() as { id: string }).id;
+    const approved = await request(`/hr/requests/leave/${id}/review`, "POST", { revision: 1, decision: "approved", comment: "核准" });
+    expect(approved.status, await approved.clone().text()).toBe(200);
+    expect(d1.sqlite.prepare("SELECT delta_half_hours FROM hr_annual_leave_ledger WHERE leave_request_id=? AND entry_kind='leave_request'").get(id)).toMatchObject({ delta_half_hours: -6 });
+    const crossMonth = await request("/hr/requests/leave", "POST", { employeeUserId: "employee", leaveTypeId, startsAt: "2026-08-31T23:00", endsAt: "2026-09-01T01:00", reason: "跨月特休" });
+    expect(crossMonth.status, await crossMonth.clone().text()).toBe(201);
+    const months = await request("/hr/me/leave-months?year=2026", "GET", undefined, employeeCookie);
+    expect(await months.json()).toMatchObject({ months: [expect.objectContaining({ month: "2026-09", totalMinutes: 60 }), expect.objectContaining({ month: "2026-08", totalMinutes: 240 })] });
   });
 
   it("請假審核只核准審核者看到的那一版：本人入口與申請中心都擋下被申請人改過的內容", async () => {
