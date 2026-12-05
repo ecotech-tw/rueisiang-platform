@@ -4,11 +4,11 @@ import { parseDbTimestamp } from "./db-timestamp.js";
 import { inJsonArray, jsonArrayValues } from "./sql-lists.js";
 import { classifyDailyClockEvents, dailyClockEventKindSql } from "./hr-attendance-kind.js";
 import { calendarSpecialAppliesToScope, resolveCalendarSpecials, resolveDayTypes } from "./hr-calendar.js";
-import { HrError, hrEmployeeName, hrEmployeeNumberOrder, writeHrMutation, type HrActor } from "./hr-people.js";
+import { HrError, canonicalEmploymentCondition, hrEmployeeName, hrEmployeeNumberOrder, writeHrMutation, type HrActor } from "./hr-people.js";
 import { hrAttendanceLocations, hrClockEvents, hrEmployeeAttendanceLocations, hrEmploymentAttendanceSettings } from "./schema/hr-attendance.js";
 import { hrEmployments } from "./schema/hr-people.js";
 import { users } from "./schema/auth.js";
-import { hrScheduleEntries, hrScheduleWorkerEntries, hrScheduleVersions } from "./schema/hr-scheduling.js";
+import { hrOvertimeRequests, hrScheduleEntries, hrScheduleWorkerEntries, hrScheduleVersions } from "./schema/hr-scheduling.js";
 import { hrLeaveRequests } from "./schema/hr-payroll.js";
 import { scopes } from "./schema/reports.js";
 import { formatTaipeiDate, taipeiDateFromUtcWallClock, taipeiMidnightUtc } from "./taipei-time.js";
@@ -333,8 +333,9 @@ function overnightScheduleForDate(schedules: CalendarSchedule[], date: string) {
 }
 
 function calendarEventsForDate<T extends { eventKind: "clock_in" | "clock_out" | null; recordedEventKind?: "clock_in" | "clock_out"; occurredAt: string }>(eventDates: Map<string, T[]>, date: string, schedule: ReturnType<typeof scheduleForDate>, previousOvernight: ReturnType<typeof scheduleForDate>, includeEvent: (event: T) => boolean = () => true) {
-  const current = (eventDates.get(date) ?? []).filter((event): event is T & { eventKind: "clock_in" | "clock_out" } => event.eventKind !== null && includeEvent(event));
-  const withoutPreviousClose = previousOvernight && current[0]?.recordedEventKind === "clock_out" ? current.slice(1) : current;
+  const current = (eventDates.get(date) ?? []).filter(includeEvent);
+  const remaining = previousOvernight && current[0]?.recordedEventKind === "clock_out" ? classifyDailyClockEvents(current.slice(1)) : current;
+  const withoutPreviousClose = remaining.filter((event): event is T & { eventKind: "clock_in" | "clock_out" } => event.eventKind !== null);
   if (!schedule || withoutPreviousClose.at(-1)?.eventKind !== "clock_in") return withoutPreviousClose;
   if (schedule.endsAt.slice(0, 10) <= date) return withoutPreviousClose;
   const nextClose = (eventDates.get(calendarDate(date, 1)) ?? []).filter(includeEvent)[0];
@@ -376,7 +377,7 @@ function calendarAnomaly(events: Array<{ eventKind: "clock_in" | "clock_out"; oc
   return null;
 }
 
-export async function getHrClockCalendar(db: Database, userId: string, year: number, month: number) {
+export async function getHrClockCalendar(db: Database, userId: string, year: number, month: number, options: { includeAttendanceEvents?: boolean } = {}) {
   const employment = await currentEmployment(db, userId);
   const monthStart = `${year}-${String(month).padStart(2, "0")}-01`;
   const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
@@ -397,7 +398,7 @@ export async function getHrClockCalendar(db: Database, userId: string, year: num
       .innerJoin(hrScheduleVersions, eq(hrScheduleVersions.id, hrScheduleEntries.scheduleVersionId))
       .innerJoin(hrEmployments, eq(hrEmployments.id, hrScheduleEntries.employmentId))
       .where(and(
-        eq(hrEmployments.employeeUserId, userId), isNull(hrEmployments.archivedAt), eq(hrScheduleVersions.status, "published"),
+        eq(hrEmployments.employeeUserId, userId), options.includeAttendanceEvents ? undefined : isNull(hrEmployments.archivedAt), eq(hrScheduleVersions.status, "published"),
         sql`${hrScheduleVersions.versionNumber} = (SELECT max(latest_schedule_version.version_number) FROM hr_schedule_versions AS latest_schedule_version WHERE latest_schedule_version.period_start = ${hrScheduleVersions.periodStart} AND latest_schedule_version.period_end = ${hrScheduleVersions.periodEnd} AND latest_schedule_version.status = 'published')`,
         sql`${hrScheduleEntries.workDate} BETWEEN ${queryStart} AND ${monthEnd}`,
       )),
@@ -406,6 +407,8 @@ export async function getHrClockCalendar(db: Database, userId: string, year: num
       rowId: sql<number>`hr_clock_events.rowid`,
       eventKind: hrClockEvents.eventKind,
       recordedEventKind: hrClockEvents.eventKind,
+      sourceKind: hrClockEvents.sourceKind,
+      manualReason: hrClockEvents.manualReason,
       occurredAt: hrClockEvents.occurredAt,
       scopeId: hrClockEvents.scopeId,
       locationName: sql<string | null>`coalesce(nullif(${hrClockEvents.locationNameSnapshot}, ''), ${hrAttendanceLocations.name})`,
@@ -451,7 +454,8 @@ export async function getHrClockCalendar(db: Database, userId: string, year: num
     const activeEmployments = employments;
     const employed = activeEmployments.length > 0;
     const scheduledEmployment = activeEmployments.find((employment) => modeByEmployment.get(employment.id) === "scheduled");
-    const scheduleRows = scheduledEmployment ? scheduleByEmployment.get(scheduledEmployment.id) ?? [] : [];
+    const scheduleRows = options.includeAttendanceEvents ? schedules : scheduledEmployment ? scheduleByEmployment.get(scheduledEmployment.id) ?? [] : [];
+    const displayPreviousOvernight = options.includeAttendanceEvents ? overnightScheduleForDate(scheduleRows, date) : null;
     const special = calendarSpecials.get(date);
     const rowsForDate = scheduleRows.filter((row) => row.workDate === date);
     // 同一天若有多個據點，只排除災防停班適用的那些班；其他據點仍照原排班判斷出勤。
@@ -476,6 +480,8 @@ export async function getHrClockCalendar(db: Database, userId: string, year: num
       ? null
       : calendarAnomaly(anomalyEvents, schedule, expected, Boolean(scheduledEmployment));
     const anomaly = detectedAnomaly?.code ?? null;
+    const displayEvents = options.includeAttendanceEvents ? calendarEventsForDate(eventDates, date, scheduleForDate(scheduleRows, date), displayPreviousOvernight) : [];
+    const displayKinds = new Map(displayEvents.map((event) => [event.id, event.eventKind]));
     return {
       date,
       weekday,
@@ -491,10 +497,59 @@ export async function getHrClockCalendar(db: Database, userId: string, year: num
       anomalyMessage: detectedAnomaly?.message ?? null,
       expectedStartAt: schedule?.startsAt ?? null,
       expectedEndAt: schedule?.endsAt ?? null,
-      events: dayEvents.map(({ eventDate: _eventDate, rowId: _rowId, scopeId: _scopeId, recordedEventKind: _recordedEventKind, ...event }) => event),
+      events: dayEvents.map(({ eventDate: _eventDate, rowId: _rowId, scopeId: _scopeId, recordedEventKind, ...event }, eventIndex) => ({ ...event,
+        eventKind: options.includeAttendanceEvents
+          ? displayPreviousOvernight && eventIndex === 0 && recordedEventKind === "clock_out" ? "clock_out" as const : displayKinds.get(event.id) ?? null
+          : event.eventKind,
+      })),
+      // 總覽保留停班日的打卡事實；跨日配對沿用員工日曆規則，不拿首末時間另猜一段。
+      ...(options.includeAttendanceEvents ? { attendanceEvents: displayEvents
+        .map(({ eventDate: _eventDate, rowId: _rowId, scopeId: _scopeId, recordedEventKind: _recordedEventKind, ...event }) => event) } : {}),
     };
   });
   return { year, month, today, days };
+}
+
+const attendanceCalendarEmployeeFields = { userId: sql<string>`${hrEmployments.employeeUserId}`, employeeNumber: hrEmployments.employeeNumber, name: hrEmployeeName };
+
+/** 封存任職與停用帳號仍能查歷史；重聘紀錄只在選單留一個人。 */
+export async function listHrAttendanceCalendarEmployees(db: Database) {
+  return db.select(attendanceCalendarEmployeeFields).from(hrEmployments)
+    .innerJoin(users, eq(users.id, hrEmployments.employeeUserId))
+    .where(canonicalEmploymentCondition())
+    .orderBy(...hrEmployeeNumberOrder("asc"), asc(hrEmployments.employeeUserId));
+}
+
+export async function getHrAttendanceCalendar(db: Database, userId: string, year: number, month: number) {
+  if (!Number.isInteger(year) || year < 1900 || year > 2100 || !Number.isInteger(month) || month < 1 || month > 12) throw new HrError(400, "出勤月曆的年月不正確。");
+  const [employee] = await db.select(attendanceCalendarEmployeeFields).from(hrEmployments)
+    .innerJoin(users, eq(users.id, hrEmployments.employeeUserId))
+    .where(and(canonicalEmploymentCondition(), eq(hrEmployments.employeeUserId, userId))).limit(1);
+  if (!employee) throw new HrError(404, "找不到這位員工。");
+  const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
+  const endDate = calendarDate(`${year}-${String(month).padStart(2, "0")}-${new Date(Date.UTC(year, month, 0)).getUTCDate()}`, 1);
+  const [calendar, overtime] = await Promise.all([
+    getHrClockCalendar(db, userId, year, month, { includeAttendanceEvents: true }),
+    db.select({
+      id: hrOvertimeRequests.id, requestedStart: hrOvertimeRequests.requestedStart, requestedEnd: hrOvertimeRequests.requestedEnd,
+      actualStart: hrOvertimeRequests.actualStart, actualEnd: hrOvertimeRequests.actualEnd,
+      status: hrOvertimeRequests.status, reason: hrOvertimeRequests.reason, settlementKind: hrOvertimeRequests.settlementKind,
+      reviewedAt: hrOvertimeRequests.reviewedAt, decisionReason: hrOvertimeRequests.decisionReason,
+    }).from(hrOvertimeRequests).innerJoin(hrEmployments, eq(hrEmployments.id, hrOvertimeRequests.employmentId))
+      .where(and(eq(hrEmployments.employeeUserId, userId),
+        sql`${hrOvertimeRequests.requestedStart} < ${taipeiMidnightUtc(endDate)}`,
+        sql`${hrOvertimeRequests.requestedEnd} > ${taipeiMidnightUtc(startDate)}`))
+      .orderBy(asc(hrOvertimeRequests.requestedStart), asc(hrOvertimeRequests.id)),
+  ]);
+  return { employee, year, month, today: calendar.today, days: calendar.days.map((day) => {
+    const start = taipeiMidnightUtc(day.date);
+    const end = taipeiMidnightUtc(calendarDate(day.date, 1));
+    return {
+      date: day.date, weekday: day.weekday, dayType: day.dayType,
+      events: day.events, attendanceEvents: day.attendanceEvents ?? [],
+      overtime: overtime.filter((request) => request.requestedStart < end && request.requestedEnd > start),
+    };
+  }) };
 }
 
 /**

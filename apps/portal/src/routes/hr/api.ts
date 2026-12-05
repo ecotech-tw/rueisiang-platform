@@ -45,6 +45,18 @@ export interface CompensationVersion { id: string; employmentId: string; version
 export interface InsuranceVersion { id: string; employmentId: string; scheme: "labor" | "health"; versionNumber: number; status: "enrolled" | "withdrawn"; validFrom: string; validTo: string | null; insuredAmountMinor: number; dependentCount: number; rateYear: number; sourceKind: "official" | "manual"; sourceUrl: string; note: string; voidedAt?: string | null; voidedBy?: string | null; createdAt: string; createdBy: string }
 export interface LeaveRequest { id: string; employmentId: string; leaveType: string; status: "draft" | "pending" | "approved" | "rejected" | "cancelled"; startsAt: string; endsAt: string; startsOn: string; endsOn: string; durationMinutes: number; payRatePpm?: number; reason: string; reviewedBy: string | null; reviewedAt: string | null; reviewComment: string | null; createdAt: string; createdBy: string }
 export interface AttendanceEvent { id: string; eventKind: "clock_in" | "clock_out" | null; occurredAt: string; locationName: string | null; scopeName?: string | null; distanceMeters: number | null; sourceKind?: string; manualReason?: string; recordedBy?: string | null }
+export interface AttendanceCalendarEmployee { userId: string; employeeNumber: string; name: string }
+export interface AttendanceCalendarOvertime {
+  id: string; requestedStart: string; requestedEnd: string; actualStart: string | null; actualEnd: string | null;
+  status: FormRequestStatus; reason: string; settlementKind: "pay" | "compensatory"; reviewedAt: string | null; decisionReason: string;
+}
+export interface AttendanceCalendarDay {
+  date: string; weekday: number; dayType: HrDayType;
+  events: AttendanceEvent[]; attendanceEvents: AttendanceEvent[]; overtime: AttendanceCalendarOvertime[];
+}
+export interface AttendanceCalendarResponse {
+  employee: AttendanceCalendarEmployee; year: number; month: number; today: string; days: AttendanceCalendarDay[];
+}
 export interface Profile { photo?: { id: string } | null; personalData?: HrPersonalData; employee: Employee & { supervisorName?: string | null }; employments: Employment[]; /** 只有出勤讀取權限時不回傳。 */ assignments?: Assignment[]; attendanceAssignments?: AttendanceAssignment[]; compensation?: CompensationVersion[]; insurance?: InsuranceVersion[]; leave?: LeaveRequest[]; attendanceEvents?: AttendanceEvent[] }
 
 const employeeNumberCollator = new Intl.Collator("zh-Hant", { numeric: true, sensitivity: "base" });

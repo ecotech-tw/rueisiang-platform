@@ -1,12 +1,13 @@
 import { parseDbDate } from "@rueisiang/db/db-timestamp";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useSession } from "../../auth/session.js";
 import { Pager } from "../../shell/Pager.js";
 import { SortableHeader } from "../../shell/SortableHeader.js";
 import { usePageTitle } from "../../shell/usePageTitle.js";
-import { Alert, Button, DataTable, EmptyState, FilterFields, FilterInput, FilterSelect, FilterToggle, FilterToolbar, FormHint, Page, PageHeader, Panel, SEARCH_INPUT_WIDTH, StatusBadge } from "../../ui/index.js";
+import { Alert, Button, DataTable, EmptyState, FilterFields, FilterInput, FilterSelect, FilterToggle, FilterToolbar, FormHint, Page, PageHeader, Panel, SEARCH_INPUT_WIDTH, SegmentedControl, StatusBadge } from "../../ui/index.js";
 import { useHrQuery, type AttendanceEvent } from "./api.js";
 import { HrPageSkeleton } from "./HrSkeleton.js";
+import { HrAttendanceCalendar } from "./AttendanceCalendar.js";
 
 interface AttendanceEventRow extends AttendanceEvent {
   employeeUserId: string;
@@ -32,6 +33,14 @@ function dateTime(value: string): string {
 export function HrAttendanceRecords() {
   usePageTitle("出勤紀錄");
   const { permissions, user } = useSession();
+  const [view, setView] = useState("list");
+  if (!permissions.has("hr:office:read") || !user?.isHrAdministrator) return <Alert tone="danger">出勤明細僅限全平台 HR 管理者查看。</Alert>;
+  const actions = <SegmentedControl skin="outlined" aria-label="出勤檢視方式" value={view} onChange={setView} options={[{ value: "list", label: "列表" }, { value: "calendar", label: "月曆" }]} />;
+  return view === "calendar" ? <HrAttendanceCalendar actions={actions} /> : <AttendanceRecordsList actions={actions} />;
+}
+
+function AttendanceRecordsList({ actions }: { actions: ReactNode }) {
+  const { permissions, user } = useSession();
   const canRead = permissions.has("hr:office:read");
   const isHrAdministrator = user?.isHrAdministrator ?? false;
   const [filters, setFilters] = useState({ page: 1, pageSize: 25, search: "", eventKind: "all", sourceKind: "all", startDate: "", endDate: "", sortField: "occurredAt", sortDirection: "desc" as "asc" | "desc" });
@@ -49,7 +58,7 @@ export function HrAttendanceRecords() {
   const rows = data?.events ?? [];
   const total = data?.total ?? 0;
   return <Page layout="fills">
-    <PageHeader title="出勤紀錄" description="查看全體員工的打卡明細；時間由伺服器保存，歷史辦公位置與營運據點使用當時快照。" />
+    <PageHeader title="出勤紀錄" description="查看全體員工的打卡明細；時間由伺服器保存，歷史辦公位置與營運據點使用當時快照。" actions={actions} />
     <Panel grows>
       <FilterToolbar>
         <FilterInput label="搜尋員工" type="search" className={SEARCH_INPUT_WIDTH} placeholder="姓名、員工編號或 Email" value={filters.search} onChange={(event) => update({ search: event.target.value })} />
