@@ -1,4 +1,4 @@
-import { calculateHrPayroll, createDatabase, createHrLeaveRequest, getHrSelfLeaveMonths } from "@rueisiang/db";
+import { calculateHrPayroll, closeHrPayrollRun, createDatabase, createHrLeaveRequest, deleteHrPayrollRun, getHrSelfLeaveMonths } from "@rueisiang/db";
 import { hrLeaveRequests } from "@rueisiang/db/schema";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { seedDevData } from "./dev/fixtures.js";
@@ -123,6 +123,40 @@ describe("排班制請假與薪資分攤邊界", () => {
     const result = await payroll();
     expect(d1.sqlite.prepare("SELECT count(*) AS total FROM hr_payroll_request_sources WHERE payroll_run_id=? AND source_id=?").get(result.result.runId, request.id))
       .toMatchObject({ total: 0 });
+  });
+
+  it("跨月班表變更必須使既有試算失效，不能只比對本月班表與原假單", async () => {
+    d1.sqlite.exec(`UPDATE hr_schedule_entries SET starts_at='2026-08-31 22:00:00',ends_at='2026-09-01 06:00:00',standard_minutes=480,break_minutes=0
+      WHERE id='dev-schedule-entry-wang-31'`);
+    nextMonthSchedule("14:00", "18:00", 240);
+    await leave("2026-09-01T00:00", "2026-09-01T07:00");
+    const september = await payroll("2026-09");
+    expect(september.deduction).toBe(37_500);
+    d1.sqlite.exec("DELETE FROM hr_schedule_entries WHERE id='dev-schedule-entry-wang-31'");
+    await expect(closeHrPayrollRun(createDatabase(d1 as never), september.result.runId, actor))
+      .rejects.toMatchObject({ status: 409, message: expect.stringContaining("來源已變更") });
+    await deleteHrPayrollRun(createDatabase(d1 as never), september.result.runId, actor);
+    expect((await payroll("2026-09")).deduction).toBe(150_000);
+  });
+
+  it.each([false, true])("舊薪資快照缺少計算模式不算變更，但真正改成 elapsed 仍會擋結帳（改模式：%s）", async (changedMode) => {
+    await createDatabase(d1 as never).insert(hrLeaveRequests).values({
+      id: "legacy-snapshot-leave", employmentId: "dev-employment-wang", leaveTypeId: "dev-leave-type-personal", leaveType: "事假", status: "approved",
+      startsAt: utc("2026-08-10T09:00"), endsAt: utc("2026-08-10T10:00"), startsOn: "2026-08-10", endsOn: "2026-08-11",
+      durationMinutes: 60, payRatePpm: 0, reason: "部署前假單", createdBy: actor.id,
+    });
+    const august = await payroll();
+    const stored = d1.sqlite.prepare("SELECT source_snapshot_json FROM hr_payroll_runs WHERE id=?").get(august.result.runId) as { source_snapshot_json: string };
+    const snapshot = JSON.parse(stored.source_snapshot_json) as { leaves: Array<Record<string, unknown>> };
+    for (const row of snapshot.leaves) delete row.calculationMode;
+    d1.sqlite.prepare("UPDATE hr_payroll_runs SET source_snapshot_json=? WHERE id=?").run(JSON.stringify(snapshot), august.result.runId);
+    if (changedMode) {
+      d1.sqlite.exec("UPDATE hr_leave_requests SET calculation_mode='elapsed' WHERE id='legacy-snapshot-leave'");
+      await expect(closeHrPayrollRun(createDatabase(d1 as never), august.result.runId, actor))
+        .rejects.toMatchObject({ status: 409, message: expect.stringContaining("來源已變更") });
+    } else {
+      await expect(closeHrPayrollRun(createDatabase(d1 as never), august.result.runId, actor)).resolves.toMatchObject({ status: "closed" });
+    }
   });
 
   it("新單保存 elapsed 模式，不因事後改為一般辦公而扣掉午休", async () => {

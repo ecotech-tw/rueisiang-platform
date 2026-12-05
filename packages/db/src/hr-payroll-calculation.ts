@@ -414,14 +414,13 @@ function scaleLeaveWorkdayBreakdown(breakdown: Map<string, HrLeaveWorkdayBreakdo
   }] as const));
 }
 
-async function payrollLeavesForPeriod(db: Database, candidates: Array<typeof hrLeaveRequests.$inferSelect>, period: { start: string; end: string }, breakdowns?: Map<string, Map<string, HrLeaveWorkdayBreakdown>>) {
+async function payrollLeavesForPeriod(db: Database, candidates: Array<typeof hrLeaveRequests.$inferSelect>, period: { start: string; end: string }, breakdowns: Map<string, Map<string, HrLeaveWorkdayBreakdown>>) {
   const leaves: typeof candidates = [];
   for (const leave of candidates) {
-    // 快照只需驗算月界：月中假單的原班次工作日仍在本月；試算另外保留每張新單的分攤快取。
-    if (leave.calculationMode === "elapsed" && (breakdowns || leave.startsOn <= period.start || leave.startsOn === period.end)) {
+    if (leave.calculationMode === "elapsed") {
       const breakdown = scaleLeaveWorkdayBreakdown(await calculateHrLeaveWorkdayBreakdown(db, leave), leave.durationMinutes, false);
       if (![...breakdown.keys()].some((date) => date >= period.start && date < period.end)) continue;
-      breakdowns?.set(leave.id, breakdown);
+      breakdowns.set(leave.id, breakdown);
     }
     leaves.push(leave);
   }
@@ -734,6 +733,13 @@ function payrollSnapshotsMatch(currentValue: string, savedValue: string) {
         delete saved[key];
       }
     }
+    // 新欄位的預設值不代表舊來源變動；真正改用 elapsed 仍必須被比對出來。
+    for (const snapshot of [current, saved]) {
+      if (Array.isArray(snapshot.leaves)) snapshot.leaves = snapshot.leaves.map((leave) => {
+        if (!leave || typeof leave !== "object" || Array.isArray(leave)) return leave;
+        return { calculationMode: "work_segments", ...leave };
+      });
+    }
     return comparablePayrollSnapshot(JSON.stringify(current)) === comparablePayrollSnapshot(JSON.stringify(saved));
   } catch {
     return comparablePayrollSnapshot(currentValue) === comparablePayrollSnapshot(savedValue);
@@ -886,10 +892,18 @@ async function getPayrollSourceSnapshot(db: Database, input: PayrollSourceSnapsh
     savedGroupsByShift.set(key, groups);
   }
   const requiresTemplateGrouping = [...savedGroupsByShift.values()].some((groups) => groups.size > 1);
+  const leaveBreakdowns = new Map<string, Map<string, HrLeaveWorkdayBreakdown>>();
+  const periodLeaves = await payrollLeavesForPeriod(db, leaves, input.period, leaveBreakdowns);
+  // 新假單可能依賴前／後月班次；只保存本月班表及原假單不足以攔下跨月來源變更。
+  const elapsedLeaveBreakdowns = [...leaveBreakdowns].map(([id, days]) => ({
+    id,
+    days: [...days].map(([workDate, value]) => ({ workDate, ...value })).sort((left, right) => left.workDate.localeCompare(right.workDate)),
+  })).sort((left, right) => left.id.localeCompare(right.id));
   return stableJson({
     periodKey: input.period.periodKey,
     ...(requiresTemplateGrouping ? { scheduleAllocationGrouping: "template-v2", allocationWorkerStates: allocationWorkerRows } : {}),
-    employments, employeeProfiles, accountProfiles, attendanceSettings, compensations, compensationItems, insurance, insuranceRules, leaves: await payrollLeavesForPeriod(db, leaves, input.period),
+    employments, employeeProfiles, accountProfiles, attendanceSettings, compensations, compensationItems, insurance, insuranceRules, leaves: periodLeaves,
+    ...(elapsedLeaveBreakdowns.length ? { elapsedLeaveBreakdowns } : {}),
     annualLeaveEntitlements, annualLeaveLedger, monthlyLeaves, monthlyHourly, overtime, workerOvertime, clocks, allocationEmploymentStates, allocationClocks, scheduleVersions, calendarDays, calendarDayScopes,
     scheduleEntries: scheduleEntries.map(({ entry }) => entry),
     workerScheduleEntries: workerScheduleEntries.map(({ entry }) => entry),
