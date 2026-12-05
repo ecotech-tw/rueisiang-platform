@@ -154,7 +154,8 @@ Open Platform 是另一條路：一次性授權換 refresh token，之後程式�
 ### CYBERBIZ：官網訂單回補與現場統一出庫
 
 現場在 CYBERBIZ 統一處理實際出庫；官網接單先扣、出庫再扣會重複計算。訂單回補以
-WMS 公司倉數量核對，預設僅觀察，查詢入口為「倉儲 → 操作紀錄 → 官網訂單回補」。
+WMS 公司倉數量核對，寫入模式由部署設定決定，未設定時僅觀察。
+查詢入口為「倉儲 → 操作紀錄 → 官網訂單回補」。
 安全邊界與限制見 [`docs/cyberbiz-order-restock.md`](./docs/cyberbiz-order-restock.md)。
 保留現場統一出庫時，不可再疊加蝦皮訂單自動扣 WMS 的另一套帳。
 
