@@ -2364,6 +2364,7 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
       }
     } else {
       // 舊 hr_leave_requests 只作歷史相容；新月份資料存在時不與人工登記重複扣款。
+      const deductionByDate = new Map<string, number>();
       for (const leave of deductibleLeaves) {
         let breakdown = leaveWorkdayBreakdowns.get(leave.id);
         if (!breakdown) {
@@ -2386,11 +2387,16 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
           const daily = compensation.payBasis === "monthly"
             ? Math.floor(compensation.baseAmountMinor / monthlyDivisorDays)
             : compensation.payBasis === "daily" ? compensation.baseAmountMinor : Math.round(compensation.baseAmountMinor * dayBreakdown.standardMinutes / 60);
-          const amount = Math.floor(daily * dayBreakdown.workMinutes / dayBreakdown.standardMinutes * (PPM - leave.payRatePpm) / PPM);
+          const rawAmount = Math.floor(daily * dayBreakdown.workMinutes / dayBreakdown.standardMinutes * (PPM - leave.payRatePpm) / PPM);
+          const deducted = deductionByDate.get(day) ?? 0;
+          // 排班制可在班外請假；每日上限必須跨假單共用，不能靠拆單扣超過一日日薪。
+          const amount = Math.min(rawAmount, Math.max(0, daily - deducted));
+          deductionByDate.set(day, deducted + amount);
           leaveDeduction += amount;
           if (amount > 0) {
-            addLeaveHours(leave.leaveType, dayBreakdown.workMinutes);
-            leaveCalculationParts.push({ formula: `floor(${leave.leaveType} ${day}：${payrollFormulaMoney(daily)} × ${payrollFormulaHours(dayBreakdown.workMinutes / 60)} 小時 ÷ ${payrollFormulaHours(dayBreakdown.standardMinutes / 60)} 小時 × ${payrollFormulaPercent(PPM - leave.payRatePpm)})`, amountMinor: amount });
+            addLeaveHours(leave.leaveType, dayBreakdown.workMinutes * amount / rawAmount);
+            const formula = `floor(${leave.leaveType} ${day}：${payrollFormulaMoney(daily)} × ${payrollFormulaHours(dayBreakdown.workMinutes / 60)} 小時 ÷ ${payrollFormulaHours(dayBreakdown.standardMinutes / 60)} 小時 × ${payrollFormulaPercent(PPM - leave.payRatePpm)})`;
+            leaveCalculationParts.push({ formula: amount < rawAmount ? `min(${formula}, 當日剩餘可扣 ${payrollFormulaMoney(daily - deducted)})` : formula, amountMinor: amount });
           }
         }
       }

@@ -591,6 +591,27 @@ describe("HR 薪資與櫃點獎金試算", () => {
     ]));
   });
 
+  it.each([
+    { label: "單張", intervals: [["00:00", "16:00"]] },
+    { label: "拆成兩張", intervals: [["00:00", "08:00"], ["08:00", "16:00"]] },
+    { label: "拆成三張且部分觸及上限", intervals: [["00:00", "06:00"], ["06:00", "12:00"], ["12:00", "16:00"]] },
+  ])("排班制同日請假共用扣款上限，不因拆單超過日薪（$label）", async ({ label, intervals }) => {
+    for (const [start, end] of intervals) {
+      const created = await request("/hr/requests/leave", "POST", {
+        employeeUserId: "dev-wang@ecotech.tw", leaveTypeId: "dev-leave-type-personal", startsAt: `2026-08-10T${start}`, endsAt: `2026-08-10T${end}`, reason: label,
+      });
+      expect(created.status, await created.clone().text()).toBe(201);
+    }
+    const calculated = await request("/hr/payroll/calculate", "POST", {
+      periodKey: "2026-08", employeeUserIds: ["dev-wang@ecotech.tw"], workerIds: [], requestId: `test-leave-daily-cap-${label}`,
+    });
+    expect(calculated.status, await calculated.clone().text()).toBe(200);
+    const body = await calculated.json() as { run: { employees: Array<{ lines: Array<{ lineKey: string; amountMinor: number; explanation: Record<string, unknown> }> }> } };
+    expect(body.run.employees[0]!.lines).toEqual(expect.arrayContaining([
+      expect.objectContaining({ lineKey: "unpaid_leave", amountMinor: 150_000, explanation: expect.objectContaining({ leaveHours: [{ leaveType: "事假", hours: 8 }] }) }),
+    ]));
+  });
+
   it("排班制時薪請假依該日標準工時計算", async () => {
     const db = createDatabase(d1 as never);
     const actor = "dev-eli-lin@ecotech.tw";
