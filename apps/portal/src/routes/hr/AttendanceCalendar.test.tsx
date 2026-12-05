@@ -107,6 +107,33 @@ describe("出勤月曆顯示", () => {
 });
 
 describe("出勤月曆互動與查詢隔離", () => {
+  it("工具列移除可見欄名並置中對齊，保留員工與月份的可存取名稱", async () => {
+    await mount(); await click(button("月曆"));
+    const toolbar = container.querySelector("form")!;
+    expect(toolbar.querySelector("[data-field]")).toBeNull();
+    expect(toolbar.querySelector('select[aria-label="員工"]')).not.toBeNull();
+    const month = toolbar.querySelector<HTMLInputElement>('input[type="month"][aria-label="月份"]')!;
+    expect(month).not.toBeNull();
+    expect(month.parentElement?.classList.contains("items-center")).toBe(true);
+    expect(month.parentElement?.classList.contains("items-end")).toBe(false);
+    expect([...toolbar.querySelectorAll("label, span")].some((element) => element.textContent === "員工" || element.textContent === "月份")).toBe(false);
+  });
+  it("月曆不重複顯示員工與月份統計，星期列在日期捲動區內固定且有實色底", async () => {
+    await mount(); await click(button("月曆")); await selectEmployee("a");
+    const calendarSection = container.querySelector('section[aria-label$="出勤月曆"]')!;
+    expect(calendarSection.textContent).not.toContain("王小明");
+    expect(calendarSection.textContent).not.toContain("天有打卡");
+    const weekdayHeader = calendarSection.querySelector<HTMLDivElement>('[aria-hidden="true"]')!;
+    expect(weekdayHeader.textContent).toBe("日一二三四五六");
+    for (const name of ["sticky", "top-0", "z-2", "bg-canvas", "max-[760px]:hidden"]) expect(weekdayHeader.classList.contains(name)).toBe(true);
+    const scroller = weekdayHeader.closest(".overflow-auto")!;
+    expect(scroller).not.toBeNull();
+    expect(scroller.classList.contains("mt-4")).toBe(true);
+    expect(scroller.classList.contains("pt-4")).toBe(false);
+    await click(container.querySelector<HTMLButtonElement>('button[aria-label*="查看出勤明細"]')!);
+    expect(weekdayHeader.closest(".overflow-auto")).not.toBeNull();
+    expect(container.querySelector("aside")).not.toBeNull();
+  });
   it.each(["pending", "error"] as const)("列表 %s 時仍能切換並載入月曆，不依賴列表成功", async (state) => {
     if (state === "pending") listGate = new Promise<void>((resolve) => { releaseList = resolve; });
     else failList = true;
