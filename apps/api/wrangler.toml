@@ -135,8 +135,8 @@ CYBERBIZ_SALES_GITHUB_REF = "main"
 # 核准測試用設定：影響所有 CYBERBIZ 報表；測試後需改回 github/false。
 CYBERBIZ_REPORT_RUNNER_MODE = "container"
 CYBERBIZ_CHALLENGE_CLICK_ENABLED = "true"
-# 官網回補先蒐集真實證據，不因部署自動寫入正式庫存。
-CYBERBIZ_ORDER_RESTOCK_MODE = "observe"
+# 經人工核准啟用；退回 observe 不會撤銷已送出中的庫存調整。
+CYBERBIZ_ORDER_RESTOCK_MODE = "apply"
 PI_AGENT_MODEL = "gpt-6-luna"
 CYBERBIZ_API_RELAY_URL = "https://cyberbiz-relay.rueisiang.com"
 NAS_STORAGE_URL = "https://storage.rueisiang.com"

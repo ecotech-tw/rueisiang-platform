@@ -573,6 +573,29 @@ describe("回補安全故障與模式切換", () => {
     expect((await db.select().from(wmsItems))[0]!.quantity).toBe(12742);
   });
 
+  it.each(["pending", "observed", "review"] as const)("切到 apply 不升級或重播既有 observe 的 %s 工作", async (state) => {
+    await receive("observe");
+    if (state === "observed") await run("observe");
+    if (state === "review") {
+      currentOrder.statuses.fulfillment_status = "fulfilled";
+      await run("observe"); currentOrder = orderPayload();
+    }
+    const previous = await job(); expect(previous.state).toBe(state);
+    await run("apply");
+    if (state === "pending") expect(await job()).toMatchObject({ mode: "observe", state: "observed" });
+    else expect(await job()).toEqual(previous);
+    expect(writes).toHaveLength(0); expect(quantity).toBe(12737);
+  });
+
+  it("啟用 apply 後才收到舊 observe 訂單取消，不補扣未曾由本程式回補的數量", async () => {
+    await receive("observe"); await run("observe"); const previous = await job();
+    quantity += 5;
+    currentOrder.statuses.order_status = "cancelled"; currentOrder.timings.cancelled_at = new Date().toISOString();
+    await receive("apply", currentOrder, "orders/cancelled"); await run("apply");
+    expect((await job("cancel")).state).toBe("skipped"); expect(await job()).toEqual(previous);
+    expect(writes).toHaveLength(0); expect(quantity).toBe(12742);
+  });
+
   it.each(["observe", "apply"] as const)("接收 %s 事件失敗，切換當前模式也不改寫接收模式", async (mode) => {
     currentOrder.created_at = new Date(Date.now() - 7 * 60_000).toISOString();
     await db.update(wmsItems).set({ updatedAt: new Date(Date.now() - 10 * 60_000).toISOString() });
