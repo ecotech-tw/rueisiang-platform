@@ -13,7 +13,7 @@ export { compareDbTimestamp, normalizeDbTimestamp, parseDbDate, parseDbTimestamp
 export { formatTaipeiDate, taipeiDateFromUtcWallClock, taipeiMidnightUtc, taipeiWallClockToUtc } from "./taipei-time.js";
 export {
   checkHrClockLocation, createHrAttendanceLocation, createHrAttendanceLocationAssignment, createHrClockEvent, endHrAttendanceLocationAssignment, listHrAttendanceEvents, HR_ATTENDANCE_EVENT_PAGE_SIZES, type HrAttendanceEventListQuery,
-  getHrAttendanceLocation, setHrAttendanceLocationPrimary, updateHrAttendanceScope, getHrClockCalendar, countHrClockCalendarAnomalies, getHrClockMapCenters, getHrClockStatus, listHrAttendanceLocations, updateHrAttendanceLocation, HR_ATTENDANCE_LOCATION_PAGE_SIZES, type HrAttendanceLocationListQuery, type HrAttendanceScopeUpdateInput,
+  getHrAttendanceCalendar, listHrAttendanceCalendarEmployees, getHrAttendanceLocation, setHrAttendanceLocationPrimary, updateHrAttendanceScope, getHrClockCalendar, countHrClockCalendarAnomalies, getHrClockMapCenters, getHrClockStatus, listHrAttendanceLocations, updateHrAttendanceLocation, HR_ATTENDANCE_LOCATION_PAGE_SIZES, type HrAttendanceLocationListQuery, type HrAttendanceScopeUpdateInput,
 } from "./hr-attendance.js";
 export { getHrOverview, type HrOverviewResult, type HrOverviewPayrollStatus } from "./hr-overview.js";
 export { beginHrRfidEnrollment, cancelHrRfidEnrollment, captureHrRfidScan, confirmHrRfidEnrollment, getHrRfidCard, getHrRfidEnrollment, parseHrRfidPacket, revokeHrRfidCard, HrRfidError, type HrRfidCard, type HrRfidEnrollment } from "./hr-rfid.js";

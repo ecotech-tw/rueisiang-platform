@@ -178,7 +178,7 @@ function employmentStatusExpression() {
 }
 
 /** 列表以每位 User 的在職列為準；沒有在職列時才退回最近一筆未在職歷史。 */
-function canonicalEmploymentCondition() {
+export function canonicalEmploymentCondition() {
   return sql`${hrEmployments.personKind} = 'employee' AND ${hrEmployments.id} = (
     SELECT candidate.id
     FROM hr_employments AS candidate
