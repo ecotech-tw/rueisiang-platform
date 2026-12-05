@@ -77,6 +77,24 @@ beforeEach(async () => {
 afterEach(() => d1.sqlite.close());
 
 describe("HR 假別額度發放", () => {
+  it("排班制未排班也可請補休，跨午休不扣時數且仍限制整數小時與額度", async () => {
+    const updated = await request(`/hr/employments/${employmentId}/attendance-mode`, "PATCH", { attendanceMode: "scheduled", revision: 1 });
+    expect(updated.status, await updated.clone().text()).toBe(200);
+    const today = todayTaipei();
+    await issue(120, dateOffset(today, 30));
+    const end = await request("/hr/me/leave-end", "POST", { leaveTypeId, startsAt: `${today}T11:30`, durationMinutes: 120 }, employeeCookie);
+    expect(end.status, await end.clone().text()).toBe(200);
+    expect(await end.json()).toMatchObject({ endsAt: `${today} 05:30:00`, durationMinutes: 120 });
+    const fractional = await request("/hr/me/leave-requests", "POST", { leaveTypeId, startsAt: `${today}T12:00`, endsAt: `${today}T12:30`, reason: "半小時不可用" }, employeeCookie);
+    expect(fractional.status).toBe(400);
+    const insufficient = await request("/hr/me/leave-requests", "POST", { leaveTypeId, startsAt: `${today}T11:00`, endsAt: `${today}T14:00`, reason: "超過補休額度" }, employeeCookie);
+    expect(insufficient.status).toBe(409);
+    const created = await request("/hr/requests/leave", "POST", { employeeUserId: "employee", leaveTypeId, startsAt: `${today}T11:30`, endsAt: `${today}T13:30`, reason: "跨午休補休" });
+    expect(created.status, await created.clone().text()).toBe(201);
+    const id = (await created.json() as { id: string }).id;
+    expect(d1.sqlite.prepare("SELECT delta_minutes FROM hr_leave_grant_ledger WHERE leave_request_id=? AND entry_kind='leave_request'").get(id)).toMatchObject({ delta_minutes: -120 });
+  });
+
   it("補休以整數小時計算，工時依工作日與班表，並依最早到期額度扣除", async () => {
     const today = todayTaipei();
     const outsideWorkday = await request("/hr/requests/leave-duration", "POST", { employeeUserId: "employee", leaveTypeId, startsAt: `${today}T23:00`, endsAt: `${dateOffset(today, 1)}T00:00` });

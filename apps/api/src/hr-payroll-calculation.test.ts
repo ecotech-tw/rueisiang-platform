@@ -576,6 +576,21 @@ describe("HR 薪資與櫃點獎金試算", () => {
     ]));
   });
 
+  it.each(["2026-08-10", "2026-08-11"])("排班制跨午休請假即使沒有當日班表也按保存時數扣款（%s）", async (date) => {
+    const created = await request("/hr/requests/leave", "POST", {
+      employeeUserId: "dev-wang@ecotech.tw", leaveTypeId: "dev-leave-type-personal", startsAt: `${date}T11:00`, endsAt: `${date}T14:00`, reason: "排班制跨午休請假扣款",
+    });
+    expect(created.status, await created.clone().text()).toBe(201);
+    const response = await request("/hr/payroll/calculate", "POST", {
+      periodKey: "2026-08", employeeUserIds: ["dev-wang@ecotech.tw"], workerIds: [], requestId: `test-elapsed-leave-${date}`,
+    });
+    expect(response.status, await response.clone().text()).toBe(200);
+    const body = await response.json() as { run: { employees: Array<{ lines: Array<{ lineKey: string; amountMinor: number; explanation: Record<string, unknown> }> }> } };
+    expect(body.run.employees[0]!.lines).toEqual(expect.arrayContaining([
+      expect.objectContaining({ lineKey: "unpaid_leave", amountMinor: 56_250, explanation: expect.objectContaining({ leaveHours: [{ leaveType: "事假", hours: 3 }] }) }),
+    ]));
+  });
+
   it("排班制時薪請假依該日標準工時計算", async () => {
     const db = createDatabase(d1 as never);
     const actor = "dev-eli-lin@ecotech.tw";

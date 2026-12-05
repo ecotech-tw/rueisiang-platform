@@ -216,22 +216,39 @@ function calculateScheduledWorkdayBreakdown(rows: LeaveScheduleRow[], startsAt: 
 }
 
 async function loadWorkdaySchedules(db: Database, employmentId: string, startsOn: string, endsOn: string) {
-  const [setting] = await db.select({ attendanceMode: hrEmploymentAttendanceSettings.attendanceMode })
+  const [setting] = await db.select({ attendanceMode: hrEmploymentAttendanceSettings.attendanceMode, personKind: hrEmployments.personKind })
     .from(hrEmploymentAttendanceSettings)
+    .innerJoin(hrEmployments, eq(hrEmployments.id, hrEmploymentAttendanceSettings.employmentId))
     .where(eq(hrEmploymentAttendanceSettings.employmentId, employmentId))
     .limit(1);
   const schedules = await listPublishedLeaveSchedules(db, employmentId, startsOn, endsOn);
-  return { schedules, scheduled: schedules.length > 0 || setting?.attendanceMode === "scheduled" };
+  return {
+    schedules,
+    scheduled: schedules.length > 0 || setting?.attendanceMode === "scheduled",
+    elapsedLeave: setting?.personKind === "employee" && setting.attendanceMode === "scheduled",
+  };
+}
+
+/** 排班制正式員工不靠班表取得請假時數；班表只保留薪資端的每日標準工時。 */
+function calculateElapsedLeaveBreakdown(schedules: LeaveScheduleRow[], startsAt: number, endsAt: number, startsOn: string, endsOn: string) {
+  const standardMinutesByDate = new Map<string, number>();
+  for (const row of schedules) standardMinutesByDate.set(row.workDate, (standardMinutesByDate.get(row.workDate) ?? 0) + row.standardMinutes);
+  return new Map(datesBetween(startsOn, endsOn).map((date) => [date, {
+    workMinutes: overlapMinutes(startsAt, endsAt, canonicalTaipeiTime(date, "00:00:00", "請假日期"), canonicalTaipeiTime(nextTaipeiDate(date), "00:00:00", "請假日期")),
+    // 尚未排班仍可申請；薪資按既有公司標準每日 8 小時換算，扣款上限仍由薪資端處理。
+    standardMinutes: standardMinutesByDate.get(date) ?? 8 * 60,
+  }]));
 }
 
 async function calculateLeaveWorkdayBreakdown(db: Database, employmentId: string, startsAt: number, endsAt: number, startsOn: string, endsOn: string) {
-  const { schedules, scheduled } = await loadWorkdaySchedules(db, employmentId, startsOn, endsOn);
+  const { schedules, scheduled, elapsedLeave } = await loadWorkdaySchedules(db, employmentId, startsOn, endsOn);
+  if (elapsedLeave) return calculateElapsedLeaveBreakdown(schedules, startsAt, endsAt, startsOn, endsOn);
   if (scheduled) return calculateScheduledWorkdayBreakdown(schedules, startsAt, endsAt);
   return calculateStandardWorkdayBreakdown(startsAt, endsAt, startsOn, endsOn);
 }
 
 /**
- * 加班的預設起算點與請假時數讀同一份「當天排到幾點」，兩邊對班表的解讀才不會漂移。
+ * 加班的預設起算點仍以「當天排到幾點」為準，不受請假可脫離班表申請的規則影響。
  * 排班制沒有班次的日子不會出現在結果裡；一般辦公沒有逐日班表時沿用公司標準下班時間。
  */
 export async function listHrWorkdayEnds(db: Database, employmentId: string, startsOn: string, endsOn: string) {
@@ -297,7 +314,7 @@ async function resolveLeaveInterval(db: Database, input: HrLeaveDurationInput) {
   const durationMinutes = await calculateLeaveWorkMinutes(db, employmentId, stamp(normalized.startsAt, "請假開始時間"), stamp(normalized.endsAt, "請假結束時間"), normalized.startsOn, normalized.endsOn);
   const unit = isGrantLeave ? 60 : HALF_HOUR_MINUTES;
   if (!Number.isSafeInteger(durationMinutes) || durationMinutes < unit || durationMinutes % unit !== 0) {
-    throw new HrError(400, isGrantLeave ? "額度發放假別請假時數必須是 1 小時的整數倍，且至少 1 小時。" : "請假時數必須依工作日、班表與休息時間計算為 0.5 小時的倍數，且至少 0.5 小時。 ");
+    throw new HrError(400, isGrantLeave ? "額度發放假別請假時數必須是 1 小時的整數倍，且至少 1 小時。" : "請假時數必須是 0.5 小時的倍數，且至少 0.5 小時。 ");
   }
   return { employmentId, interval: { ...normalized, durationMinutes } };
 }
@@ -341,8 +358,8 @@ export interface HrLeaveEndInput {
 }
 
 /**
- * 「從幾點開始請幾小時」反推結束時間。請假時數只算工作時間，所以不能在前端用開始時間直接加：
- * 跨午休、跨班次或跨日時，結束時間會比「開始＋時數」晚。
+ * 「從幾點開始請幾小時」反推結束時間。排班制正式員工直接加上時數；
+ * 其他員工仍依工作區段換算，跨午休、跨班次或跨日時可能延後結束。
  */
 export async function calculateHrLeaveEnd(db: Database, input: HrLeaveEndInput) {
   const startMs = stamp(input.startsAt, "請假開始時間");
@@ -354,11 +371,18 @@ export async function calculateHrLeaveEnd(db: Database, input: HrLeaveEndInput) 
   if (!Number.isSafeInteger(input.durationMinutes) || input.durationMinutes < unit || input.durationMinutes % unit !== 0) {
     throw new HrError(400, isGrantLeave ? "額度發放假別請假時數必須是 1 小時的整數倍，且至少 1 小時。" : "請假時數必須是 0.5 小時的倍數，且至少 0.5 小時。");
   }
+  if (input.durationMinutes > MAX_LEAVE_MINUTES) throw new HrError(400, "請假期間不可超過 31 天。 ");
   const limitMs = startMs + MAX_LEAVE_MINUTES * 60_000;
   const startsOn = formatTaipeiDate(startMs);
   const endsOn = nextTaipeiDate(formatTaipeiDate(limitMs));
   const employmentId = await ensureEmploymentForPeriod(db, input.employeeUserId, startsOn, endsOn);
-  const { schedules } = await loadWorkdaySchedules(db, employmentId, startsOn, endsOn);
+  const { schedules, elapsedLeave } = await loadWorkdaySchedules(db, employmentId, startsOn, endsOn);
+  if (elapsedLeave) {
+    return calculateHrLeaveDuration(db, {
+      ...input,
+      endsAt: new Date(startMs + input.durationMinutes * 60_000).toISOString().slice(0, 19).replace("T", " "),
+    });
+  }
   // 正向算法是看「請假區間內」有沒有班表來決定用班表還是標準工時，而區間要先有結束時間才知道。
   // 所以兩種都推一次，只留正向驗算後時數相符的，再取最早結束的那個：
   // 31 天內零星的一筆班次不會把結束時間拉到那一天，排班制也不會被標準工時多拖到隔天早上。

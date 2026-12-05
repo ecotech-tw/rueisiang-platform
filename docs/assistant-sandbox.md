@@ -74,7 +74,7 @@ HR 本人工具先依可信 LINE 私訊的 Messaging UID，在 `LINE_LIFF_CHANNE
 
 加班申請查詢的條件與分頁跟假單相同（`dateField` 是 `work` 或 `submitted`），兩處不同：狀態沒有 `cancelled` 與 `draft`（加班取消是直接刪列，也沒有流程寫入草稿）；依加班日期查的預設區間是今天前後各 30 天，因為加班多半事前申請。核定時段與申請時段分開回，不回申請原因。
 
-班表查詢預設今天起 14 天、最多 62 天，讀的版本與出勤頁讀本人班表相同：同一期間最新的已發布版（`latestPublishedScheduleVersion`）。每一天都回一列並帶 `scheduleStatus`，整體帶 `attendanceMode`。班表版本以期間為單位、不分據點，而且存檔就是發布，所以 `scheduleStatus` 分三種：`not_published`（那個月還沒有人發布）、`not_assigned`（發布了，但這位員工在那一版裡一個班都沒有）、`assigned`（排到了，這時沒有班次才是真的沒排班）。`not_assigned` 與 HR 總覽的「還沒排的人數」是同一個想法但不是同一條規則：總覽看版本號最大的那一版（不管狀態）且只數排班制員工，是給 HR 看進度的；這裡回答的是員工實際該照哪一版上班。`attendanceMode` 是 `scheduled`（設定為排班制，或已發布班表裡真的有他的班，與請假算時數的判斷一致）、`general`（含沒有設定列）、`no_active_employment`。`scheduled` 以外與前兩種 `scheduleStatus` 都不是休假，工具把它們明講出來，模型才不會把沒有班次說成放假。
+班表查詢預設今天起 14 天、最多 62 天，讀的版本與出勤頁讀本人班表相同：同一期間最新的已發布版（`latestPublishedScheduleVersion`）。每一天都回一列並帶 `scheduleStatus`，整體帶 `attendanceMode`。班表版本以期間為單位、不分據點，而且存檔就是發布，所以 `scheduleStatus` 分三種：`not_published`（那個月還沒有人發布）、`not_assigned`（發布了，但這位員工在那一版裡一個班都沒有）、`assigned`（排到了，這時沒有班次才是真的沒排班）。`not_assigned` 與 HR 總覽的「還沒排的人數」是同一個想法但不是同一條規則：總覽看版本號最大的那一版（不管狀態）且只數排班制員工，是給 HR 看進度的；這裡回答的是員工實際該照哪一版上班。`attendanceMode` 是 `scheduled`（設定為排班制，或已發布班表裡真的有他的班，與加班預設下班時間的判斷一致）、`general`（含沒有設定列）、`no_active_employment`。`scheduled` 以外與前兩種 `scheduleStatus` 都不是休假，工具把它們明講出來，模型才不會把沒有班次說成放假。
 
 會讓「有班」變成「不用上班」的三件事跟班次一起回：當天核准與待審的請假（核准的假不會刪掉班次；封存任職上的假不算）、日型與假日名稱、災防停班（`stopWork`，形狀與行事曆工具相同）。LINE 的 HR 回合呼叫過 HR 工具後不能再呼叫行事曆工具，漏給就只能答成照常上班。
 
