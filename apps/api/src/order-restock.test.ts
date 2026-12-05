@@ -93,6 +93,98 @@ beforeEach(async () => {
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
+async function untrackedOrder(withMirror = true) {
+  if (withMirror) {
+    await db.insert(items).values({ id: "box", sku: "BOX", name: "未入庫商品", source: "cyberbiz" });
+    await db.insert(cyberbizProducts).values({ itemId: "box", cyberbizProductId: "110", cyberbizVariantId: "210" });
+  }
+  currentOrder = orderPayload({ line_items: [{ id: 910, product_id: 110, product_variant_id: 210, sku: "BOX", quantity: 1, related_items: [] }] });
+}
+
+describe("僅回補 WMS 列管品項", () => {
+  it.each(["observe", "apply"] as const)("%s 直接略過未入庫品項，不需另外排除、不讀寫官網庫存", async (mode) => {
+    await untrackedOrder(); await receive(mode); await run(mode);
+    expect(await job()).toMatchObject({ state: "skipped", itemId: null, remoteBefore: null, remoteAfter: null, targetQuantity: null });
+    expect((await job()).reason).toContain("未納入 WMS 庫存管理");
+    expect(writes).toHaveLength(0); expect(productReads).toBe(0); expect(await db.select().from(wmsItems)).toHaveLength(1);
+  });
+  it("未存在於商品鏡像、WMS 也無此 SKU 或款式時同樣略過", async () => {
+    await untrackedOrder(false); await receive("observe"); await run("observe");
+    expect((await job()).state).toBe("skipped"); expect(writes).toHaveLength(0);
+  });
+  it("同單正常單品照原規則回補，未入庫列只略過自己", async () => {
+    await untrackedOrder(); currentOrder = orderPayload({ line_items: [orderPayload().line_items[0], currentOrder.line_items[0]] });
+    await receive(); await run();
+    const rows = await db.select().from(cyberbizOrderRestocks);
+    expect(rows.find((row) => row.variantId === "200")?.state).toBe("applied");
+    expect(rows.find((row) => row.variantId === "210")?.state).toBe("skipped");
+    expect(quantity).toBe(12742); expect(writes).toHaveLength(1);
+  });
+  it("WMS 有 SKU 但沒有 CYBERBIZ 連結，仍轉人工而不是略過或按 SKU 寫入", async () => {
+    await db.delete(cyberbizProducts); await receive(); await run();
+    expect((await job()).state).toBe("review"); expect(productReads).toBe(0); expect(writes).toHaveLength(0);
+  });
+  it.each(["sku", "variant"])("WMS 可由 %s 辨認為已列管、但精確身分不符時仍轉人工", async (by) => {
+    currentOrder = orderPayload({ line_items: [{ id: 910, product_id: 999, product_variant_id: by === "variant" ? 200 : 999, sku: by === "sku" ? "SOAP" : "OTHER", quantity: 1 }] });
+    await receive(); await run(); expect((await job()).state).toBe("review"); expect(writes).toHaveLength(0); expect(productReads).toBe(0);
+  });
+  it("不以未入庫放寬真正含 related_items 的組合或退貨整單驗證", async () => {
+    await untrackedOrder();
+    currentOrder = orderPayload({ line_items: [orderPayload().line_items[0], { ...currentOrder.line_items[0], related_items: [{ id: 123 }] }] });
+    await receive(); await run();
+    expect((await db.select().from(cyberbizOrderRestocks)).every((row) => row.state === "review")).toBe(true);
+    expect(await hasUnresolvedOrderRestock(db, "soap")).toBe(true); expect(writes).toHaveLength(0);
+  });
+  it("退貨或無效數量仍轉人工，不因未入庫就冒充已確認範圍", async () => {
+    await untrackedOrder(); currentOrder.line_items[0]!.quantity = 0;
+    await receive("observe"); await run("observe"); expect((await job()).state).toBe("review");
+  });
+  it("WMS 範圍查詢失敗不當成查無品項", async () => {
+    await untrackedOrder(); await receive("observe");
+    const spy = vi.spyOn(db, "get").mockImplementationOnce(() => { throw new Error("WMS 查詢失敗"); });
+    await run("observe"); spy.mockRestore();
+    expect((await job()).state).toBe("review"); expect(writes).toHaveLength(0);
+  });
+  it.each(["sku", "variant"])("略過提交前才新增 %s 列管關係，SQL guard 轉人工且無幽靈 skipped", async (by) => {
+    await untrackedOrder(); await receive("observe"); const batch = db.batch.bind(db);
+    const spy = vi.spyOn(db, "batch").mockImplementationOnce((async (queries) => {
+      if (by === "sku") await db.insert(wmsItems).values({ itemId: "box", quantity: 0 });
+      else await db.update(cyberbizProducts).set({ cyberbizVariantId: "210" }).where(eq(cyberbizProducts.itemId, "soap"));
+      return batch(queries);
+    }) as typeof db.batch);
+    await run("observe"); spy.mockRestore();
+    expect((await job()).state).toBe("review"); expect((await job()).reason).toContain("提交略過前");
+    expect(await db.select().from(activityEvents).where(eq(activityEvents.eventType, "order_restock_skipped"))).toHaveLength(0);
+    expect(writes).toHaveLength(0); expect(productReads).toBe(0);
+  });
+  it("入列後才納入倉儲，不自動替舊工作猜測或補上寫入連結", async () => {
+    await untrackedOrder(); await receive("observe"); await db.insert(wmsItems).values({ itemId: "box", quantity: 3 });
+    await run("observe"); expect((await job()).state).toBe("review"); expect(writes).toHaveLength(0);
+  });
+  it("舊待確認不因分類規則變更而自動結案或重跑", async () => {
+    await untrackedOrder(); await receive("observe");
+    await db.update(cyberbizOrderRestocks).set({ state: "review", reason: "舊版缺少連結待確認" });
+    const previous = await job(); await run("observe"); expect(await job()).toEqual(previous);
+  });
+  it("從未回補的未列管商品取消也略過，不反向扣庫存", async () => {
+    await untrackedOrder(); await receive("observe"); await run("observe");
+    currentOrder.statuses.order_status = "cancelled"; currentOrder.timings.cancelled_at = new Date().toISOString();
+    await receive("observe", currentOrder, "orders/cancelled"); await run("observe");
+    expect((await job("cancel")).state).toBe("skipped"); expect(writes).toHaveLength(0);
+  });
+  it("已連結工作入列後移出 WMS，不能變成未列管直接略過", async () => {
+    await receive(); await db.delete(wmsItems); await run();
+    expect((await job()).state).toBe("review"); expect(writes).toHaveLength(0);
+  });
+  it.each(["applied", "checking", "applying", "review"] as const)("原 apply 為 %s 後移出 WMS，取消仍須確認，不自動略過", async (state) => {
+    await receive(); await run(); expect((await job()).state).toBe("applied");
+    await db.update(cyberbizOrderRestocks).set({ state }); await db.delete(wmsItems);
+    currentOrder.statuses.order_status = "cancelled"; currentOrder.timings.cancelled_at = new Date().toISOString();
+    await receive("apply", currentOrder, "orders/cancelled"); await run();
+    expect((await job("cancel")).state).toBe("review"); expect(writes).toHaveLength(1);
+  });
+});
+
 describe("官網下單回補", () => {
   it("缺省及未知模式都只觀察", () => {
     expect(orderRestockMode()).toBe("observe");
