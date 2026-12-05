@@ -112,6 +112,17 @@ describe("僅回補 WMS 列管品項", () => {
     await untrackedOrder(false); await receive("observe"); await run("observe");
     expect((await job()).state).toBe("skipped"); expect(writes).toHaveLength(0);
   });
+  it.each([{ stored: "é", incoming: "é" }, { stored: "ß", incoming: "SS" }])("Unicode SKU $stored／$incoming 已在 WMS，沒有連結也必須轉人工", async ({ stored, incoming }) => {
+    await untrackedOrder(); currentOrder.line_items[0]!.sku = incoming;
+    await db.insert(items).values({ id: "unicode-stock", sku: stored, name: "已列管", source: "custom" });
+    await db.insert(wmsItems).values({ itemId: "unicode-stock", quantity: 0 });
+    await receive("observe"); await run("observe"); expect((await job()).state).toBe("review");
+    expect(productReads).toBe(0); expect(writes).toHaveLength(0);
+  });
+  it("Unicode SKU 確實不在 WMS 時仍可略過，不將整批非 ASCII 一律轉人工", async () => {
+    await untrackedOrder(); currentOrder.line_items[0]!.sku = "未入庫組合";
+    await receive("observe"); await run("observe"); expect((await job()).state).toBe("skipped");
+  });
   it("同單正常單品照原規則回補，未入庫列只略過自己", async () => {
     await untrackedOrder(); currentOrder = orderPayload({ line_items: [orderPayload().line_items[0], currentOrder.line_items[0]] });
     await receive(); await run();
@@ -141,15 +152,19 @@ describe("僅回補 WMS 列管品項", () => {
   });
   it("WMS 範圍查詢失敗不當成查無品項", async () => {
     await untrackedOrder(); await receive("observe");
-    const spy = vi.spyOn(db, "get").mockImplementationOnce(() => { throw new Error("WMS 查詢失敗"); });
-    await run("observe"); spy.mockRestore();
+    d1.sqlite.exec("DROP TABLE wms_items");
+    await run("observe");
     expect((await job()).state).toBe("review"); expect(writes).toHaveLength(0);
   });
-  it.each(["sku", "variant"])("略過提交前才新增 %s 列管關係，SQL guard 轉人工且無幽靈 skipped", async (by) => {
-    await untrackedOrder(); await receive("observe"); const batch = db.batch.bind(db);
+  it.each(["sku", "variant", "unicode"])("略過提交前才新增 %s 列管關係，SQL guard 轉人工且無幽靈 skipped", async (by) => {
+    await untrackedOrder(); if (by === "unicode") currentOrder.line_items[0]!.sku = "SS";
+    await receive("observe"); const batch = db.batch.bind(db);
     const spy = vi.spyOn(db, "batch").mockImplementationOnce((async (queries) => {
       if (by === "sku") await db.insert(wmsItems).values({ itemId: "box", quantity: 0 });
-      else await db.update(cyberbizProducts).set({ cyberbizVariantId: "210" }).where(eq(cyberbizProducts.itemId, "soap"));
+      else if (by === "unicode") {
+        await db.insert(items).values({ id: "unicode-stock", sku: "ß", name: "新列管", source: "custom" });
+        await db.insert(wmsItems).values({ itemId: "unicode-stock", quantity: 0 });
+      } else await db.update(cyberbizProducts).set({ cyberbizVariantId: "210" }).where(eq(cyberbizProducts.itemId, "soap"));
       return batch(queries);
     }) as typeof db.batch);
     await run("observe"); spy.mockRestore();

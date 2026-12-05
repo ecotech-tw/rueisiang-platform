@@ -4,7 +4,7 @@ import { activityRow } from "./activity.js";
 import type { Database } from "./client.js";
 import { parseDbDate, toDbTimestamp } from "./db-timestamp.js";
 import { hasUnresolvedOrderRestock } from "./order-restock-state.js";
-import { isOutsideWmsRestockScope, outsideWmsRestockGuard } from "./order-restock-scope.js";
+import { readOutsideWmsRestockGuard } from "./order-restock-scope.js";
 import { activityEvents } from "./schema/activity.js";
 import { cyberbizWebhookEvents } from "./schema/crm.js";
 import { cyberbizOrderRestocks, type CyberbizOrderRestock, type OrderRestockMode, type OrderRestockState } from "./schema/cyberbiz-order-restocks.js";
@@ -220,14 +220,15 @@ async function runRestock(db: Database, initial: CyberbizOrderRestock, clients: 
     }).where(and(eq(cyberbizOrderRestocks.id, row.id), eq(cyberbizOrderRestocks.state, "pending"))).returning();
     if (!claimed.length) return;
     row = claimed[0]!;
-    if (!row.itemId && await isOutsideWmsRestockScope(db, row)) {
+    const outsideGuard = !row.itemId ? await readOutsideWmsRestockGuard(db, row) : undefined;
+    if (outsideGuard) {
       const [original] = row.phase === "cancel" ? await db.select().from(cyberbizOrderRestocks).where(and(
         eq(cyberbizOrderRestocks.orderId, row.orderId), eq(cyberbizOrderRestocks.phase, "create"), eq(cyberbizOrderRestocks.variantId, row.variantId),
       )) : [];
       if (original?.mode === "apply" && !["skipped", "unchanged", "observed"].includes(original.state)) {
         throw new ReviewRequired("原下單回補可能已執行，不能因品項已移出 WMS 而略過取消校正，須人工確認。");
       }
-      const { changed } = await finish(db, row, { state: "skipped", reason: "未納入 WMS 庫存管理，不執行官網回補。" }, undefined, undefined, outsideWmsRestockGuard(row));
+      const { changed } = await finish(db, row, { state: "skipped", reason: "未納入 WMS 庫存管理，不執行官網回補。" }, undefined, undefined, outsideGuard);
       if (!changed) throw new ReviewRequired("提交略過前 WMS 列管範圍或工作狀態已變更，須人工確認。");
       return;
     }
