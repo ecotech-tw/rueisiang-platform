@@ -1,6 +1,6 @@
 import { parseDbDate } from "@rueisiang/db/db-timestamp";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Alert, Button, Dialog, DropdownSelect, EmptyState, Field, FilterToolbar, FormHint, Page, PageHeader, Panel, StatusBadge, TextField } from "../../ui/index.js";
+import { Alert, Button, Dialog, DropdownSelect, EmptyState, FilterToolbar, FormHint, Input, Page, PageHeader, Panel, StatusBadge } from "../../ui/index.js";
 import { useHrQuery, type AttendanceCalendarDay, type AttendanceCalendarEmployee, type AttendanceCalendarOvertime, type AttendanceCalendarResponse, type AttendanceEvent, type FormRequestStatus } from "./api.js";
 
 const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
@@ -124,12 +124,12 @@ export function HrAttendanceCalendar({ actions }: { actions: ReactNode }) {
     <PageHeader title="出勤紀錄" description="以員工月曆並列打卡與加班申請；所有時間均為台北時間。" actions={actions} />
     <Panel grows>
       <FilterToolbar>
-        <Field as="div" label="員工" className="min-w-[240px] max-[760px]:w-full">
+        <div className="min-w-[240px] max-[760px]:w-full">
           <DropdownSelect aria-label="員工" searchable value={employeeUserId} placeholder="搜尋姓名或員工編號" disabled={employees.isPending || Boolean(employees.error)} options={(employees.data?.employees ?? []).map((employee) => ({ value: employee.userId, label: `${employee.employeeNumber} ${employee.name}` }))} onChange={(event) => { setEmployeeUserId(event.target.value); setSelectedDate(null); }} />
-        </Field>
-        <div className="flex min-w-0 items-end gap-1 max-[760px]:w-full">
+        </div>
+        <div className="flex min-w-0 items-center gap-1 max-[760px]:w-full">
           <Button variant="icon" icon="chevronLeft" aria-label="上一個月" disabled={period <= "1900-01"} onClick={() => changePeriod(moveAttendanceMonth(period, -1))} />
-          <TextField className="min-w-0 flex-1" label="月份" aria-label="月份" type="month" min="1900-01" max="2100-12" value={period} onChange={(event) => { if (/^\d{4}-\d{2}$/.test(event.target.value) && event.target.value >= "1900-01" && event.target.value <= "2100-12") changePeriod(event.target.value); }} />
+          <Input className="min-w-0 flex-1" aria-label="月份" type="month" min="1900-01" max="2100-12" value={period} onChange={(event) => { if (/^\d{4}-\d{2}$/.test(event.target.value) && event.target.value >= "1900-01" && event.target.value <= "2100-12") changePeriod(event.target.value); }} />
           <Button variant="icon" icon="chevronRight" aria-label="下一個月" disabled={period >= "2100-12"} onClick={() => changePeriod(moveAttendanceMonth(period, 1))} />
           <Button variant="secondary" onClick={() => changePeriod(taipeiMonth())}>本月</Button>
         </div>
@@ -139,17 +139,17 @@ export function HrAttendanceCalendar({ actions }: { actions: ReactNode }) {
         <label className="flex min-h-9 cursor-pointer items-center gap-2"><input type="checkbox" checked={showOvertime} onChange={(event) => setShowOvertime(event.target.checked)} />顯示加班申請</label>
         <label className="flex min-h-9 cursor-pointer items-center gap-2"><input type="checkbox" checked={showInactive} onChange={(event) => setShowInactive(event.target.checked)} />包含草稿、駁回與取消</label>
         <span className="text-[12px] text-muted">台北時間 · 點選日期查看完整明細（含所有申請狀態）</span>
+        {calendar.isFetching && !calendar.isPending ? <span className="text-[12px] text-muted" role="status">更新中…</span> : null}
       </div>
       {employees.error ? <Alert tone="danger">{employees.error.message}<Button variant="link" onClick={() => void employees.refetch()}>重試名單</Button></Alert> : employees.isPending ? <FormHint>載入員工名單中…</FormHint> : !employees.data?.employees.length ? <EmptyState>沒有可查詢的員工。</EmptyState> : null}
       {!employeeUserId ? <EmptyState>請選擇一位員工，查看整個月份的打卡與加班申請。</EmptyState>
         : calendar.isPending ? <div role="status" className="py-8 text-center text-muted">載入 {period} 出勤月曆中…</div>
         : calendar.error ? <Alert tone="danger">{calendar.error.message}<Button variant="link" onClick={() => void calendar.refetch()}>重新載入</Button></Alert>
-        : <div className={`min-h-0 flex-1 overflow-auto pt-4 ${selected && wide ? "grid grid-cols-[minmax(0,1fr)_320px] items-start gap-4" : ""}`}>
-          <section aria-label={`${calendar.data?.employee.name ?? ""} ${period} 出勤月曆`}>
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2"><strong>{calendar.data?.employee.employeeNumber} {calendar.data?.employee.name}</strong><span className="text-[12px] text-muted" role="status">{calendar.isFetching ? "更新中…" : `${period} · ${days.filter((day) => day.events.length).length} 天有打卡`}</span></div>
+        : <div className={`mt-4 min-h-0 flex-1 overflow-auto ${selected && wide ? "grid grid-cols-[minmax(0,1fr)_320px] items-start gap-4" : ""}`}>
+          <section className="min-w-0" aria-label={`${calendar.data?.employee.name ?? ""} ${period} 出勤月曆`}>
             {!days.some((day) => day.events.length || day.overtime.length) ? <p className="text-[13px] text-muted">這個月沒有打卡或加班申請。</p> : null}
             {!showClock && !showOvertime ? <FormHint>目前已隱藏兩類紀錄；仍可點選日期查看完整明細。</FormHint> : null}
-            <div className="mb-2 grid grid-cols-7 text-center text-[12px] text-muted max-[760px]:hidden" aria-hidden="true">{WEEKDAYS.map((day) => <span key={day}>{day}</span>)}</div>
+            <div className="sticky top-0 z-2 mb-2 grid grid-cols-7 gap-1.5 border-b border-soft-line bg-canvas py-3 text-center text-[12px] text-muted max-[760px]:hidden" aria-hidden="true">{WEEKDAYS.map((day) => <span key={day}>{day}</span>)}</div>
             <div className="grid grid-cols-7 gap-1.5 max-[760px]:grid-cols-1">
               {Array.from({ length: offset }, (_, index) => <span key={`offset-${index}`} className="max-[760px]:hidden" aria-hidden="true" />)}
               {days.map((day) => <button key={day.date} type="button" aria-label={`${day.date} 星期${WEEKDAYS[day.weekday]}，查看出勤明細`} aria-pressed={selectedDate === day.date} aria-current={day.date === calendar.data?.today ? "date" : undefined}
