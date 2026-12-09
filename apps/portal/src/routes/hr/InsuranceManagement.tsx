@@ -60,7 +60,7 @@ function InsuranceRow({ employee, canWrite, onEdit }: { employee: HrFormalEmploy
   const hasInsurance = Boolean(labor || health);
   const hasHistory = Boolean(latestLabor || latestHealth);
   const labelFor = (version: InsuranceVersion | undefined, current: InsuranceVersion | undefined) => current
-    ? `${current.status === "enrolled" ? "加保中" : "已退保"}／${money(current.insuredAmountMinor)}`
+    ? `${current.status === "enrolled" ? "加保中" : "未投保／已退保"}／${money(current.insuredAmountMinor)}`
     : version?.voidedAt ? "已撤回"
       : "未設定";
   const actionLabel = hasHistory ? "建立勞健保新版本" : "新增加保資料";
@@ -70,7 +70,7 @@ function InsuranceRow({ employee, canWrite, onEdit }: { employee: HrFormalEmploy
     <td data-label="勞保">{labelFor(latestLabor, labor)}</td>
     <td data-label="健保">{labelFor(latestHealth, health)}</td>
     <td data-label="眷屬">{health?.status === "enrolled" ? health.dependentCount : "—"}</td>
-    <td data-label="資料提醒">{labor?.sourceKind === "manual" || health?.sourceKind === "manual" ? "需人工覆核" : hasInsurance ? "—" : hasHistory ? "待修正" : "待新增"}</td>
+    <td data-label="資料提醒">{(labor?.status === "enrolled" && labor.sourceKind === "manual") || (health?.status === "enrolled" && health.sourceKind === "manual") ? "需人工覆核" : hasInsurance ? "—" : hasHistory ? "待修正" : "待新增"}</td>
     <td data-label="操作"><RowActions spacing="wide">
       {canWrite && employment ? <Button variant="icon" icon={hasHistory ? "edit" : "plus"} tone={hasHistory ? "info" : "success"} title={`${actionLabel}：${employee.legalName}`} aria-label={`${actionLabel}：${employee.legalName}`} onClick={() => onEdit({ employment, existing: hasHistory, insuranceVersions: insurance, defaultSalary: defaultSalary === undefined ? undefined : defaultSalary / 100, dependentCount: health?.dependentCount ?? latestHealth?.dependentCount })} /> : null}
     </RowActions></td>
@@ -92,7 +92,7 @@ export function HrInsuranceManagement() {
   if (!canRead) return <Alert tone="danger">勞健保明細僅限全平台 HR 管理者查看。</Alert>;
   if (employeeTable.isPending) return <HrPageSkeleton variant="table" />;
   return <Page layout="fills">
-    <PageHeader title="勞健保管理" description="在本頁查看全體員工投保狀態，並一次建立勞保與健保的加退保、級距與眷屬版本；歷史版本不可直接覆寫，誤登時可依序撤回最新版本。" actions={canWrite ? <Button icon="tune" onClick={() => setRateManagementOpen(true)}>級距管理</Button> : null} />
+    <PageHeader title="勞健保管理" description="在本頁查看全體員工投保狀態，在同一視窗分別設定勞保與健保是否投保、級距與眷屬，並一次儲存版本；歷史版本不可直接覆寫，誤登時可依序撤回最新版本。" actions={canWrite ? <Button icon="tune" onClick={() => setRateManagementOpen(true)}>級距管理</Button> : null} />
     <Panel grows>
       <EmployeeFilterBar
         search={employeeFilters.search}

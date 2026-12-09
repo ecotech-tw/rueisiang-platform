@@ -91,7 +91,11 @@ export function InsuranceEditor({ employment, existing, insuranceVersions, defau
   const validFromLabel = !existing ? "生效日" : isCorrection ? "修正版生效日" : "新版本生效日";
   const validFromHint = existing && !isCorrection ? "目前版本生效日已帶入；建立新版本請選擇新的日期。若要以原日期修正，請先撤回最新版本。" : undefined;
   const currentYear = taipeiToday().slice(0, 4);
-  const [status, setStatus] = useState<"enrolled" | "withdrawn">("enrolled");
+  const [statuses, setStatuses] = useState<Record<InsuranceScheme, InsuranceVersion["status"]>>(() => ({
+    labor: latestVersion(insuranceVersions, "labor")?.status ?? "enrolled",
+    health: latestVersion(insuranceVersions, "health")?.status ?? "enrolled",
+  }));
+  const hasEnrolled = SCHEMES.some((scheme) => statuses[scheme] === "enrolled");
   const [validFrom, setValidFrom] = useState(initialValidFrom);
   const [salary, setSalary] = useState(defaultSalary === undefined ? "" : String(defaultSalary));
   const [bracketSelections, setBracketSelections] = useState<Record<InsuranceScheme, string>>({ labor: AUTO_BRACKET, health: AUTO_BRACKET });
@@ -115,22 +119,24 @@ export function InsuranceEditor({ employment, existing, insuranceVersions, defau
     health: bracketSelections.health === AUTO_BRACKET ? selected.health : activeTables.get("health")?.brackets.find((bracket) => String(bracket.level) === bracketSelections.health),
   }), [activeTables, bracketSelections.health, bracketSelections.labor, selected]);
 
-  useEffect(() => { setMessage(""); }, [status, validFrom, salary, bracketSelections, dependents, note]);
+  useEffect(() => { setMessage(""); }, [statuses, validFrom, salary, bracketSelections, dependents, note]);
 
   const usesManualSource = (scheme: InsuranceScheme) => activeTables.get(scheme)?.sourceKind === "manual";
-  const amount = (scheme: InsuranceScheme) => status === "withdrawn" ? 0 : selectedBrackets[scheme]?.insuredAmount;
+  const requiresManualNote = SCHEMES.some((scheme) => statuses[scheme] === "enrolled" && usesManualSource(scheme));
+  const amount = (scheme: InsuranceScheme) => statuses[scheme] === "withdrawn" ? 0 : selectedBrackets[scheme]?.insuredAmount;
 
   const updateBracketSelection = (scheme: InsuranceScheme, value: string) => setBracketSelections((current) => ({ ...current, [scheme]: value }));
-  const dependentCount = Number(dependents);
+  const dependentCount = statuses.health === "enrolled" ? Number(dependents) : 0;
   const estimateValues = useMemo<InsuranceEstimateRequest>(() => ({
     validFrom,
-    versions: SCHEMES.map((scheme) => ({ scheme, status, insuredAmountMinor: (amount(scheme) ?? 0) * 100, dependentCount: scheme === "health" ? dependentCount : 0 })),
-  }), [activeTables, bracketSelections, dependentCount, selected, selectedBrackets, status, validFrom]);
+    versions: SCHEMES.map((scheme) => ({ scheme, status: statuses[scheme], insuredAmountMinor: (amount(scheme) ?? 0) * 100, dependentCount: scheme === "health" ? dependentCount : 0 })),
+  }), [activeTables, bracketSelections, dependentCount, selected, selectedBrackets, statuses, validFrom]);
   const estimateSignature = JSON.stringify(estimateValues);
-  const estimateReady = Boolean(validFrom) && Number.isSafeInteger(dependentCount) && dependentCount >= 0 && dependentCount <= 3 && (status === "withdrawn" || SCHEMES.every((scheme) => {
+  const estimateReady = Boolean(validFrom) && Number.isSafeInteger(dependentCount) && dependentCount >= 0 && dependentCount <= 3 && SCHEMES.every((scheme) => {
+    if (statuses[scheme] === "withdrawn") return true;
     const nextAmount = amount(scheme);
     return Number.isSafeInteger(nextAmount) && (nextAmount ?? 0) > 0;
-  }));
+  });
   const [debouncedEstimateValues, setDebouncedEstimateValues] = useState<InsuranceEstimateRequest | null>(null);
   useEffect(() => {
     if (!estimateReady) { setDebouncedEstimateValues(null); return; }
@@ -156,7 +162,7 @@ export function InsuranceEditor({ employment, existing, insuranceVersions, defau
   };
 
   return <>
-    <Dialog title={existing ? "建立勞健保新版本" : "新增加保資料"} titleMeta="勞保與健保一起建立版本" onClose={onClose} closeRequestRef={closeRequestRef} closeDisabled={save.isPending || voidInsurance.isPending} formProps={{ onSubmit: (event) => {
+    <Dialog title={existing ? "建立勞健保新版本" : "新增加保資料"} titleMeta="勞保與健保可分別設定是否投保" onClose={onClose} closeRequestRef={closeRequestRef} closeDisabled={save.isPending || voidInsurance.isPending} formProps={{ onSubmit: (event) => {
     event.preventDefault();
     const submittedValidFrom = new FormData(event.currentTarget).get("validFrom");
     if (typeof submittedValidFrom !== "string" || !submittedValidFrom) { setMessage("請填寫生效日。"); return; }
@@ -164,22 +170,21 @@ export function InsuranceEditor({ employment, existing, insuranceVersions, defau
       setMessage("目前版本已使用此生效日；若要建立新版本，請選擇新的日期。若要修正原版本，請先撤回最新版本。");
       return;
     }
-    const healthDependents = Number(dependents);
-    if (status === "enrolled") {
-      for (const scheme of SCHEMES) {
-        const nextAmount = amount(scheme);
-        if (!Number.isSafeInteger(nextAmount) || (nextAmount ?? 0) <= 0) { setMessage(`請輸入實際月薪，讓系統依目前啟用的${INSURANCE_LABEL[scheme]}級距帶入投保金額。`); return; }
-      }
-      if (!Number.isSafeInteger(healthDependents) || healthDependents < 0 || healthDependents > 3) { setMessage("眷屬人數必須介於 0～3。"); return; }
-      if (SCHEMES.some(usesManualSource) && !note.trim()) { setMessage("人工來源必須留下覆核備註。"); return; }
+    const healthDependents = dependentCount;
+    for (const scheme of SCHEMES) {
+      if (statuses[scheme] === "withdrawn") continue;
+      const nextAmount = amount(scheme);
+      if (!Number.isSafeInteger(nextAmount) || (nextAmount ?? 0) <= 0) { setMessage(`請輸入實際月薪，讓系統依目前啟用的${INSURANCE_LABEL[scheme]}級距帶入投保金額。`); return; }
     }
+    if (!Number.isSafeInteger(healthDependents) || healthDependents < 0 || healthDependents > 3) { setMessage("眷屬人數必須介於 0～3。"); return; }
+    if (requiresManualNote && !note.trim()) { setMessage("人工來源必須留下覆核備註。"); return; }
     setMessage("");
     const valuesFor = (scheme: InsuranceScheme) => {
       const activeTable = activeTables.get(scheme);
-      const manual = usesManualSource(scheme);
+      const manual = statuses[scheme] === "enrolled" && usesManualSource(scheme);
       return {
         scheme,
-        status,
+        status: statuses[scheme],
         validFrom: submittedValidFrom,
         // 員工封存不改寫既有版本；版本自己的有效期間仍由敘薪／投保資料管理。
         validTo: null,
@@ -187,7 +192,7 @@ export function InsuranceEditor({ employment, existing, insuranceVersions, defau
         dependentCount: scheme === "health" ? healthDependents : 0,
         rateYear: Number(currentYear),
         sourceKind: manual ? "manual" : "official",
-        sourceUrl: manual ? "" : activeTable?.sourceUrl ?? "",
+        sourceUrl: statuses[scheme] === "withdrawn" || manual ? "" : activeTable?.sourceUrl ?? "",
         note,
       };
     };
@@ -197,15 +202,9 @@ export function InsuranceEditor({ employment, existing, insuranceVersions, defau
     <Button type="submit" tone="success" loading={save.isPending} disabled={voidInsurance.isPending}>儲存</Button>
   </>}>
     <p>{allVoided ? "所有勞健保版本已撤回；請重新填寫要建立的版本，生效日已帶入最初版本日期。" : existing ? "這裡會建立新的勞健保版本，不會覆寫既有紀錄；若上一筆輸入錯誤，可先撤回最新版本，再以原生效日建立修正版。" : "系統會用目前啟用的官方級距依實際月薪自動帶入勞保與健保投保金額；每年級距調整後，再由系統整理需要調整的人員提醒管理者。"}</p>
-    <Field label="狀態"><SegmentedControl
-      aria-label="勞健保狀態"
-      value={status}
-      options={[{ value: "enrolled", label: "加保／變更級距" }, { value: "withdrawn", label: "退保" }]}
-      onChange={(value) => { if (value === "enrolled" || value === "withdrawn") setStatus(value); }}
-    /></Field>
     <TextField name="validFrom" label={validFromLabel} type="date" value={validFrom} required onChange={(event) => setValidFrom(event.target.value)} hint={validFromHint} />
-    {status === "enrolled" ? <>
-      <TextField label="實際月薪（元）" type="number" min="0" step="1" value={salary} required onChange={(event) => setSalary(event.target.value)} hint="勞保／健保級距會依月薪自動帶入，也可以從下拉選單選擇其他級距。" />
+    <p className="text-muted">勞保與健保共用本次生效日，可分別設定是否在公司投保；原已加保的險別選擇「不投保／退保」會建立退保版本，薪資依各險別計費規則結算。</p>
+    {hasEnrolled ? <TextField label="實際月薪（元）" type="number" min="0" step="1" value={salary} required onChange={(event) => setSalary(event.target.value)} hint="投保險別的級距會依月薪自動帶入，也可以從下拉選單選擇其他級距。" /> : null}
       <FieldGrid columns={2}>
         {SCHEMES.map((scheme) => {
           const activeTable = activeTables.get(scheme);
@@ -217,25 +216,33 @@ export function InsuranceEditor({ employment, existing, insuranceVersions, defau
           ];
           const displayedSelection = selection === AUTO_BRACKET ? String(selectedBracket?.level ?? "") : selection;
           return <section className="grid gap-3 self-stretch rounded-[18px] bg-paper/26 p-[14px] [box-shadow:0_1px_0_--alpha(var(--color-paper)/58%)_inset,0_0_0_1px_--alpha(var(--color-paper)/18%)_inset,0_10px_24px_--alpha(var(--color-ink)/6%)] [-webkit-backdrop-filter:blur(7px)_saturate(150%)] [backdrop-filter:blur(7px)_saturate(150%)]" key={scheme}>
-            <SelectField label={`${INSURANCE_LABEL[scheme]}級距`} value={displayedSelection} options={bracketOptions} onChange={(event) => updateBracketSelection(scheme, event.target.value)} />
+            <Field label={INSURANCE_LABEL[scheme]}><SegmentedControl
+              aria-label={`${INSURANCE_LABEL[scheme]}投保狀態`}
+              value={statuses[scheme]}
+              options={[{ value: "enrolled", label: "投保" }, { value: "withdrawn", label: "不投保／退保" }]}
+              disabled={save.isPending || voidInsurance.isPending}
+              onChange={(value) => { if (value === "enrolled" || value === "withdrawn") setStatuses((current) => ({ ...current, [scheme]: value })); }}
+            /></Field>
+            {statuses[scheme] === "enrolled"
+              ? <SelectField label={`${INSURANCE_LABEL[scheme]}級距`} value={displayedSelection} options={bracketOptions} onChange={(event) => updateBracketSelection(scheme, event.target.value)} />
+              : <p className="text-muted">不在公司投保，投保金額記錄為 NT$ 0。</p>}
           </section>;
         })}
       </FieldGrid>
-      <TextField label="健保眷屬人數（0～3）" type="number" min="0" max="3" step="1" value={dependents} onChange={(event) => setDependents(event.target.value)} />
+      {statuses.health === "enrolled" ? <TextField label="健保眷屬人數（0～3）" type="number" min="0" max="3" step="1" value={dependents} onChange={(event) => setDependents(event.target.value)} /> : null}
       <div className="grid gap-0.5 rounded-[10px] bg-paper/46 px-3 py-[10px] [box-shadow:0_1px_0_--alpha(var(--color-paper)/64%)_inset,0_0_0_1px_--alpha(var(--color-ink)/6%)_inset]" aria-live="polite">
         <div className="text-[11px] font-extrabold tracking-[.02em] text-muted">員工每月扣款試算</div>
         {calculationPending ? <span className={ESTIMATE_NOTE}>試算中…</span> : calculationError ? <span className={ESTIMATE_NOTE}>暫時無法取得試算</span> : calculated ? <>
           <div className="mt-1 grid gap-2">
-            <div className={ESTIMATE_ROW}><span className="grid gap-0.5">勞保<small className="text-muted text-[11px] font-medium">{estimateRateLabel(laborEstimate, false, 0)}</small></span>{laborEstimate?.employeeAmountMinor !== null && laborEstimate?.employeeAmountMinor !== undefined ? <strong className={ESTIMATE_AMOUNT}>{premiumLabel(laborEstimate.employeeAmountMinor)}</strong> : <span className={`grid gap-0.5 ${ ESTIMATE_NOTE }`}>尚未設定有效規則</span>}</div>
-            <div className={ESTIMATE_ROW}><span className="grid gap-0.5">健保<small className="text-muted text-[11px] font-medium">{estimateRateLabel(healthEstimate, true, dependentCount)}</small></span>{healthEstimate?.employeeAmountMinor !== null && healthEstimate?.employeeAmountMinor !== undefined ? <strong className={ESTIMATE_AMOUNT}>{premiumLabel(healthEstimate.employeeAmountMinor)}</strong> : <span className={`grid gap-0.5 ${ ESTIMATE_NOTE }`}>尚未設定有效規則</span>}</div>
+            <div className={ESTIMATE_ROW}><span className="grid gap-0.5">勞保<small className="text-muted text-[11px] font-medium">{statuses.labor === "withdrawn" ? "不投保／退保" : estimateRateLabel(laborEstimate, false, 0)}</small></span>{laborEstimate?.employeeAmountMinor !== null && laborEstimate?.employeeAmountMinor !== undefined ? <strong className={ESTIMATE_AMOUNT}>{premiumLabel(laborEstimate.employeeAmountMinor)}</strong> : <span className={`grid gap-0.5 ${ ESTIMATE_NOTE }`}>尚未設定有效規則</span>}</div>
+            <div className={ESTIMATE_ROW}><span className="grid gap-0.5">健保<small className="text-muted text-[11px] font-medium">{statuses.health === "withdrawn" ? "不投保／退保" : estimateRateLabel(healthEstimate, true, dependentCount)}</small></span>{healthEstimate?.employeeAmountMinor !== null && healthEstimate?.employeeAmountMinor !== undefined ? <strong className={ESTIMATE_AMOUNT}>{premiumLabel(healthEstimate.employeeAmountMinor)}</strong> : <span className={`grid gap-0.5 ${ ESTIMATE_NOTE }`}>尚未設定有效規則</span>}</div>
           </div>
           {totalPremium !== undefined ? <div className="mt-1 flex items-center justify-between gap-3 pt-[10px] pb-0.5 text-[13px] font-bold text-brand-dark"><span>合計</span><strong className="text-[17px] tracking-[-.01em] text-brand-dark">{premiumLabel(totalPremium)}</strong></div> : null}
         </> : Number.isSafeInteger(dependentCount) && dependentCount >= 0 && dependentCount <= 3 ? <span className={ESTIMATE_NOTE}>選擇級距後即可計算</span> : <span className={ESTIMATE_NOTE}>請輸入有效的眷屬人數</span>}
       </div>
-    </> : <Alert tone="info">退保會同時建立勞保與健保退保版本，生效日之後不再列入薪資扣款計算。</Alert>}
-    <TextField label="備註" required={SCHEMES.some(usesManualSource) && status === "enrolled"} value={note} maxLength={1000} onChange={(event) => setNote(event.target.value)} hint={SCHEMES.some(usesManualSource) && status === "enrolled" ? "人工來源必須留下覆核備註。" : undefined} />
-    {table.error ? <Alert tone="danger">{table.error.message}；請取得並啟用級距後再儲存。</Alert> : null}
-    {status === "enrolled" && !table.isPending && SCHEMES.some((scheme) => !activeTables.get(scheme)) ? <Alert tone="warning">目前年度尚未有完整已啟用的級距；請先按「取得級距」並啟用後再儲存。</Alert> : null}
+    <TextField label="備註" required={requiresManualNote} value={note} maxLength={1000} onChange={(event) => setNote(event.target.value)} hint={requiresManualNote ? "人工來源必須留下覆核備註。" : undefined} />
+    {table.error && hasEnrolled ? <Alert tone="danger">{table.error.message}；請取得並啟用投保險別的級距後再儲存。</Alert> : null}
+    {!table.isPending && SCHEMES.some((scheme) => statuses[scheme] === "enrolled" && !activeTables.get(scheme)) ? <Alert tone="warning">投保險別尚未有目前年度已啟用的級距；請先按「取得級距」並啟用後再儲存。不投保的險別不需要級距。</Alert> : null}
     {message || save.error || voidInsurance.error || calculationError ? <Alert tone="danger">{message || save.error?.message || voidInsurance.error?.message || calculationError?.message}</Alert> : null}
     </Dialog>
     {voidConfirmation ? <ConfirmDialog

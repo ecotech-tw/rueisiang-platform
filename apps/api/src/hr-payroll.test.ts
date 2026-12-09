@@ -304,6 +304,28 @@ describe("HR 薪資與勞健保", () => {
     expect(blankNote.status, await blankNote.clone().text()).toBe(201);
   });
 
+  it.each(["labor", "health"] as const)("初次只保 %s 可保存明確不投保狀態，重新加保及撤回保留原狀態", async (enrolledScheme) => {
+    await assign();
+    const profile = await (await request("/hr/employees/employee")).json() as { employments: { id: string }[] };
+    const path = `/hr/employments/${profile.employments[0]!.id}/insurance`;
+    const versions = (["labor", "health"] as const).map((scheme) => ({
+      scheme, status: scheme === enrolledScheme ? "enrolled" : "withdrawn", validFrom: "2026-01-01", validTo: null,
+      insuredAmountMinor: scheme === enrolledScheme ? 3_000_000 : 0, dependentCount: 0, rateYear: 2026,
+      sourceKind: scheme === enrolledScheme ? "manual" : "official", sourceUrl: "", note: scheme === enrolledScheme ? "初次分開投保" : "",
+    }));
+    expect((await request(path, "POST", { versions })).status).toBe(201);
+    const detail = async () => (await (await request("/hr/employees/employee")).json() as { insurance: Array<{ id: string; scheme: string; status: string; validFrom: string; validTo: string | null; voidedAt: string | null }> }).insurance;
+    expect(await detail()).toEqual(expect.arrayContaining(versions.map(({ scheme, status }) => expect.objectContaining({ scheme, status, validTo: null }))));
+    const reEnrolled = versions.map((item) => ({ ...item, status: "enrolled", validFrom: "2026-02-01", insuredAmountMinor: 3_000_000, sourceKind: "manual", note: "重新投保" }));
+    expect((await request(path, "POST", { versions: reEnrolled })).status).toBe(201);
+    const latest = (await detail()).filter((item) => item.validFrom === "2026-02-01");
+    expect(latest).toHaveLength(2);
+    expect((await request(`${path}/void`, "POST", { versionIds: latest.map((item) => item.id) })).status).toBe(200);
+    const restored = (await detail()).filter((item) => !item.voidedAt);
+    expect(restored).toHaveLength(2);
+    expect(restored).toEqual(expect.arrayContaining(versions.map(({ scheme, status }) => expect.objectContaining({ scheme, status, validFrom: "2026-01-01", validTo: null }))));
+  });
+
   it("最新勞健保版本可依序撤回到第一版並在原生效日建立修正版", async () => {
     await assign();
     const profile = await (await request("/hr/employees/employee")).json() as { employments: { id: string }[] };
