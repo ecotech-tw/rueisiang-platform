@@ -216,7 +216,7 @@ export function InsuranceEditor({ employment, existing, insuranceVersions, defau
           ];
           const displayedSelection = selection === AUTO_BRACKET ? String(selectedBracket?.level ?? "") : selection;
           return <section className="grid gap-3 self-stretch rounded-[18px] bg-paper/26 p-[14px] [box-shadow:0_1px_0_--alpha(var(--color-paper)/58%)_inset,0_0_0_1px_--alpha(var(--color-paper)/18%)_inset,0_10px_24px_--alpha(var(--color-ink)/6%)] [-webkit-backdrop-filter:blur(7px)_saturate(150%)] [backdrop-filter:blur(7px)_saturate(150%)]" key={scheme}>
-            <Field label={INSURANCE_LABEL[scheme]}><SegmentedControl
+            <Field as="div" label={INSURANCE_LABEL[scheme]}><SegmentedControl
               aria-label={`${INSURANCE_LABEL[scheme]}投保狀態`}
               value={statuses[scheme]}
               options={[{ value: "enrolled", label: "投保" }, { value: "withdrawn", label: "不投保／退保" }]}

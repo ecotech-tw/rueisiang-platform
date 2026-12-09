@@ -15,6 +15,7 @@ let client: QueryClient;
 let tables: InsuranceRateTableRecord[];
 let saves: Array<{ versions: InsuranceVersion[] }>;
 let estimates: InsuranceEstimateRequest[];
+let saveResponse: () => Response | Promise<Response>;
 const onClose = vi.fn();
 
 function rateTable(scheme: "labor" | "health", sourceKind: "official" | "manual" = "official"): InsuranceRateTableRecord {
@@ -38,6 +39,7 @@ beforeEach(() => {
   tables = [rateTable("labor"), rateTable("health")];
   saves = [];
   estimates = [];
+  saveResponse = () => Response.json({ ids: ["labor", "health"] });
   onClose.mockClear();
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
@@ -47,7 +49,7 @@ beforeEach(() => {
       estimates.push(payload);
       return Response.json({ estimates: payload.versions.map((item) => ({ ...item, employeeAmountMinor: item.status === "withdrawn" ? 0 : item.scheme === "labor" ? 10000 : 20000, employeeRatePpm: null, components: [] })) });
     }
-    if (path.endsWith("/insurance")) { saves.push(JSON.parse(String(init?.body))); return Response.json({ ids: ["labor", "health"] }); }
+    if (path.endsWith("/insurance")) { saves.push(JSON.parse(String(init?.body))); return saveResponse(); }
     throw new Error(`未預期的請求：${path}`);
   });
   client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity }, mutations: { retry: false } } });
@@ -71,6 +73,7 @@ async function mount(props: Partial<ComponentProps<typeof InsuranceEditor>> = {}
 }
 async function setStatus(scheme: "labor" | "health", enrolled: boolean) {
   const group = document.querySelector(`[aria-label="${scheme === "labor" ? "勞保" : "健保"}投保狀態"]`)!;
+  expect(group.closest("label")).toBeNull();
   const button = group.querySelectorAll<HTMLButtonElement>("button")[enrolled ? 0 : 1]!;
   await act(async () => button.click());
   expect(button.getAttribute("aria-pressed")).toBe("true");
@@ -165,6 +168,34 @@ it.each(["labor", "health"] as const)("重新開啟只有 %s 投保的資料，�
   await input("新版本生效日", "2026-02-01");
   await submit();
   expect(saves[0]?.versions.find((item) => item.scheme !== scheme)).toMatchObject({ status: "withdrawn", insuredAmountMinor: 0 });
+});
+
+it.each(["labor", "health"] as const)("點擊 %s 標題不會將不投保意外切回投保", async (scheme) => {
+  await mount();
+  await setStatus(scheme, false);
+  const group = document.querySelector(`[aria-label="${scheme === "labor" ? "勞保" : "健保"}投保狀態"]`)!;
+  const heading = group.parentElement!.querySelector<HTMLElement>("span")!;
+  await act(async () => heading.click());
+  expect(group.querySelector('button[aria-pressed="true"]')?.textContent).toBe("不投保／退保");
+  expect(saves).toHaveLength(0);
+});
+
+it("儲存期間鎖定兩個投保切換，失敗後保留分開設定並顯示錯誤", async () => {
+  let resolve!: (value: Response) => void;
+  saveResponse = () => new Promise<Response>((done) => { resolve = done; });
+  await mount();
+  await setStatus("health", false);
+  await submit();
+  expect(saves).toHaveLength(1);
+  const buttons = [...document.querySelectorAll<HTMLButtonElement>('[aria-label$="投保狀態"] button')];
+  expect(buttons).toHaveLength(4);
+  expect(buttons.every((button) => button.disabled)).toBe(true);
+  expect(onClose).not.toHaveBeenCalled();
+  await act(async () => resolve(Response.json({ error: "保險版本已變更，請重新整理。" }, { status: 409 })));
+  expect(buttons.every((button) => !button.disabled)).toBe(true);
+  expect(document.body.textContent).toContain("保險版本已變更，請重新整理。");
+  expect(document.querySelector('[aria-label="健保投保狀態"] button[aria-pressed="true"]')?.textContent).toBe("不投保／退保");
+  expect(onClose).not.toHaveBeenCalled();
 });
 
 it("已撤回的混合狀態版本可沿用原日期建立修正版", async () => {
