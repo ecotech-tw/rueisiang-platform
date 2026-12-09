@@ -1,4 +1,5 @@
 import { API_BASE_URL } from "./config.js";
+import { LEGAL_DOCUMENTS } from "@rueisiang/ui/legal";
 import { createAuthRedirectFetch } from "@rueisiang/auth/fetch-redirect";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
@@ -20,7 +21,9 @@ const root = document.getElementById("root");
 if (!root) throw new Error("找不到 #root。");
 
 const reactRoot = createRoot(root);
-void initializeLiff().then(() => {
+// 政策頁不依賴 LINE，避免 LIFF 故障時連個資告知內容也無法閱讀。
+const isLegalPage = Object.values(LEGAL_DOCUMENTS).some(({ path }) => path === window.location.pathname.replace(/\/+$/, ""));
+void (isLegalPage ? Promise.resolve() : initializeLiff()).then(() => {
   // 保留 App 的宣告式 Routes，只提供 data router，讓排班的返回／前進也能阻擋離頁。
   const router = createBrowserRouter([{ path: "*", element: <App /> }]);
   reactRoot.render(

@@ -17,9 +17,18 @@ beforeEach(() => {
   document.body.innerHTML = '<div id="root"></div>';
   vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+afterEach(() => { window.history.replaceState({}, "", "/"); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 describe("HR 啟動畫面", () => {
+  it.each(["/privacy", "/terms", "/privacy/", "/terms/?from=login"])("在 LINE 內開啟 %s 不等待 LIFF，也不受 LINE 故障影響", async (path) => {
+    window.history.replaceState({}, "", path);
+    startup.isInClient.mockReturnValue(true);
+    await import("./main.js");
+    await vi.waitFor(() => expect(startup.render).toHaveBeenCalled());
+    expect(startup.init).not.toHaveBeenCalled();
+    expect(renderToStaticMarkup(startup.render.mock.calls[0]![0])).toContain("一般 HR 應用");
+  });
+
   it("LINE 服務故障不影響一般瀏覽器掛載 HR", async () => {
     startup.isInClient.mockReturnValue(false);
     await import("./main.js");
