@@ -3,6 +3,7 @@ import { useSession } from "./auth/session.js";
 import { LiffAccountLinkPage } from "./auth/LiffAccountLinkPage.js";
 import { useHrQuery } from "./routes/hr/api.js";
 import { Login } from "./routes/Login.js";
+import { Legal } from "./routes/Legal.js";
 import { PageSpacing, PageStatus } from "./ui/index.js";
 import { HrProfile } from "./routes/Profile.js";
 import { HrClock, HrClockCalendar, HrClockLogs } from "./routes/hr/Clock.js";
@@ -55,6 +56,8 @@ function HrShell() {
 
 export function App() {
   return <Routes>
+    <Route path="/privacy" element={<Legal kind="privacy" />} />
+    <Route path="/terms" element={<Legal kind="terms" />} />
     <Route path="/login" element={<RedirectIfSignedIn><Login /></RedirectIfSignedIn>} />
     <Route element={<RequireSession><HrShell /></RequireSession>}>
       <Route element={<HrLayout />}>

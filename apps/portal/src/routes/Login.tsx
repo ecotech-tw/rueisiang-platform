@@ -1,3 +1,4 @@
+import { LegalLinks } from "@rueisiang/ui/legal";
 import { useState } from "react";
 import { useSearchParams } from "react-router";
 import { usePageTitle } from "../shell/usePageTitle.js";
@@ -86,6 +87,9 @@ export function Login() {
         <LoginNote>
           帳號需要先由管理者邀請才能登入。找不到人開通時請聯絡資訊窗口。
         </LoginNote>
+        <footer className="mt-5 border-t border-soft-line pt-3">
+          <LegalLinks />
+        </footer>
     </LoginCard>
   );
 }

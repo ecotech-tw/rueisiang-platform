@@ -13,6 +13,7 @@ import { Tags } from "./routes/crm/Tags.js";
 import { Sync } from "./routes/crm/Sync.js";
 import { Invite } from "./routes/Invite.js";
 import { Login } from "./routes/Login.js";
+import { Legal } from "./routes/Legal.js";
 import { Profile } from "./routes/me/Profile.js";
 import { HrEmployeeDetail, HrEmployees } from "./routes/hr/Employees.js";
 import { HrLanding, HrLayout } from "./routes/hr/HrLayout.js";
@@ -101,6 +102,8 @@ function RedirectIfSignedIn({ children }: { children: React.ReactNode }) {
 export function App() {
   return (
     <Routes>
+      <Route path="/privacy" element={<Legal kind="privacy" />} />
+      <Route path="/terms" element={<Legal kind="terms" />} />
       <Route
         path="/login"
         element={

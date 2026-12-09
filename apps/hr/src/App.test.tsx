@@ -127,6 +127,28 @@ async function clickButton(label: string) {
 }
 
 describe("LIFF 與一般 HR 登入流程", () => {
+  it.each([
+    ["/privacy", "隱私權政策"], ["/terms", "服務條款"],
+  ])("未登入時可以直接閱讀 %s，不呼叫 session 或 LINE 綁定 API", async (path, title) => {
+    sessionAuthorized = false;
+    liff.token = "line-id-token";
+    await renderApp(path);
+    expect(container.querySelector("h1")?.textContent).toBe(title);
+    expect(document.title).toBe(`瑞香 Ruei Siang | ${title}`);
+    expect(container.querySelector('a[href="/login"]')?.textContent).toBe("返回登入");
+    expect(requested).toEqual([]);
+  });
+
+  it.each(["/privacy", "/terms"])("已登入的支援人員閱讀 %s 不會被導回打卡或要求綁定", async (path) => {
+    supportWorker = true;
+    platformOnly = true;
+    intentPending = true;
+    await renderApp(path);
+    expect(container.querySelector("article")).not.toBeNull();
+    expect(container.textContent).not.toContain("打卡入口");
+    expect(requested).toEqual([]);
+  });
+
   it("支援人員以 Email 登入後可確認小香綁定，不誤報尚未指派正式員工", async () => {
     supportWorker = true;
     platformOnly = true;
@@ -201,6 +223,8 @@ describe("LIFF 與一般 HR 登入流程", () => {
     await renderApp("/login?signedOut=1");
     await expectText("使用 Google 帳號登入");
     expect(container.textContent).toContain("或使用帳號密碼登入");
+    expect(container.querySelector('footer a[href="/privacy"]')?.textContent).toBe("隱私權政策");
+    expect(container.querySelector('footer a[href="/terms"]')?.textContent).toBe("服務條款");
     expect(container.textContent).not.toContain("使用 LINE 重新登入");
     expect(requested).toEqual([]);
   });
