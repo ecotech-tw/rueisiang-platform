@@ -415,6 +415,36 @@ describe("HR 薪資與櫃點獎金試算", () => {
     expect((await repeat.json() as { run: { runId: string } }).run.runId).toBe(body.run.runId);
   });
 
+  it.each([
+    ["enrolled", "withdrawn"], ["withdrawn", "enrolled"], ["enrolled", "enrolled"], ["withdrawn", "withdrawn"],
+  ] as const)("勞保 %s、健保 %s 分開設定後，只計算在保險別的薪資扣款", async (laborStatus, healthStatus) => {
+    const versions = (["labor", "health"] as const).map((scheme) => {
+      const status = scheme === "labor" ? laborStatus : healthStatus;
+      return { scheme, status, validFrom: "2026-02-01", validTo: null, insuredAmountMinor: status === "enrolled" ? 4_580_000 : 0, dependentCount: 0, rateYear: 2026, sourceKind: status === "enrolled" ? "manual" : "official", sourceUrl: "", note: status === "enrolled" ? "分開投保測試" : "" };
+    });
+    const saved = await request("/hr/employments/dev-employment-lin/insurance", "POST", { versions });
+    expect(saved.status, await saved.clone().text()).toBe(201);
+    const profile = await (await request("/hr/employees/dev-eli-lin%40ecotech.tw")).json() as { insurance: Array<{ scheme: string; status: string; validFrom: string; insuredAmountMinor: number }> };
+    expect(profile.insurance).toEqual(expect.arrayContaining(versions.map(({ scheme, status, validFrom, insuredAmountMinor }) => expect.objectContaining({ scheme, status, validFrom, insuredAmountMinor }))));
+    const estimated = await request("/hr/employments/dev-employment-lin/insurance/estimate", "POST", { validFrom: "2026-08-01", versions });
+    expect(estimated.status, await estimated.clone().text()).toBe(200);
+    expect(await estimated.json()).toMatchObject({ estimates: [
+      { scheme: "labor", status: laborStatus, employeeAmountMinor: laborStatus === "enrolled" ? 114_500 : 0 },
+      { scheme: "health", status: healthStatus, employeeAmountMinor: healthStatus === "enrolled" ? 71_000 : 0 },
+    ] });
+    const response = await request("/hr/payroll/calculate", "POST", {
+      periodKey: "2026-08", employeeUserIds: ["dev-eli-lin@ecotech.tw"], requestId: `test-separate-insurance-${laborStatus}-${healthStatus}`,
+    });
+    expect(response.status, await response.clone().text()).toBe(200);
+    const body = await response.json() as { run: { employees: Array<{ lines: Array<{ lineKey: string; amountMinor: number }> }> } };
+    const lines = body.run.employees[0]!.lines;
+    for (const [scheme, status, amountMinor] of [["labor", laborStatus, 114_500], ["health", healthStatus, 71_000]] as const) {
+      const line = lines.find((item) => item.lineKey === `${scheme}_insurance`);
+      if (status === "enrolled") expect(line).toMatchObject({ amountMinor });
+      else expect(line).toBeUndefined();
+    }
+  });
+
   it("勞保月中到職按 30 日制計費，健保月底仍在保則收整月", async () => {
     d1.sqlite.exec("UPDATE hr_insurance_versions SET valid_from='2026-02-10' WHERE employment_id='dev-employment-lin'");
     const response = await request("/hr/payroll/calculate", "POST", {
