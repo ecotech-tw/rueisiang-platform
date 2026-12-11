@@ -79,10 +79,17 @@ function bracketControl(scheme: "labor" | "health") {
 async function selectBracket(scheme: "labor" | "health", label: string) {
   const button = bracketControl(scheme);
   await act(async () => button.click());
-  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((node) => node.textContent?.startsWith(label));
+  expect(button.getAttribute("aria-expanded")).toBe("true");
+  // 退場中的 portal 可能尚未卸載，不能從整頁挑第一個同名選項。
+  const listboxId = button.getAttribute("aria-controls");
+  expect(listboxId).toBeTruthy();
+  const listbox = document.getElementById(listboxId!);
+  expect(listbox?.getAttribute("role")).toBe("listbox");
+  const option = [...listbox!.querySelectorAll<HTMLElement>('[role="option"]')].find((node) => node.textContent?.startsWith(label));
   expect(option, `找不到級距選項：${label}`).toBeDefined();
   await act(async () => option!.click());
   expect(button.textContent).toContain(label);
+  expect(button.getAttribute("aria-expanded")).toBe("false");
 }
 async function setStatus(scheme: "labor" | "health", enrolled: boolean) {
   await selectBracket(scheme, enrolled ? "第 1 級" : "不在本公司投保");
@@ -128,6 +135,28 @@ it.each(["labor", "health"] as const)("只保 %s 時不要求另一險別的級�
   await submit();
   expect(saves).toHaveLength(1);
   expect(saves[0]?.versions.find((item) => item.scheme !== scheme)).toMatchObject({ status: "withdrawn", insuredAmountMinor: 0, dependentCount: 0, sourceKind: "official", sourceUrl: "" });
+});
+
+it("前一個下拉仍留在 DOM 時，只操作目前欄位對應的選單", async () => {
+  const staleListbox = document.createElement("div");
+  staleListbox.setAttribute("role", "listbox");
+  staleListbox.hidden = true;
+  const staleOption = document.createElement("button");
+  staleOption.setAttribute("role", "option");
+  staleOption.textContent = "不在本公司投保";
+  const staleClick = vi.fn();
+  staleOption.addEventListener("click", staleClick);
+  staleListbox.append(staleOption);
+  document.body.prepend(staleListbox);
+  try {
+    await mount();
+    await setStatus("health", false);
+    expect(staleClick).not.toHaveBeenCalled();
+    await submit();
+    expect(saves[0]?.versions.find((item) => item.scheme === "health")).toMatchObject({ status: "withdrawn", insuredAmountMinor: 0, dependentCount: 0 });
+  } finally {
+    staleListbox.remove();
+  }
 });
 
 it("不投保的險別缺少級距，不顯示缺漏提醒也不阻擋儲存", async () => {
