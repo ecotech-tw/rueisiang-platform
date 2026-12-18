@@ -2,7 +2,8 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Database } from "./client.js";
 import { HrError } from "./hr-people.js";
 import { hrEmployments, hrEmploymentServicePeriods } from "./schema/hr-people.js";
-import { hrPayslips, hrPayslipLines, hrPayrollPeriods, hrPayrollRuns } from "./schema/hr-payroll-runs.js";
+import { hrPayslips, hrPayslipLines, hrPayslipCompensationLinks, hrPayrollPeriods, hrPayrollRuns } from "./schema/hr-payroll-runs.js";
+import { hrCompensationVersions } from "./schema/hr-payroll.js";
 
 import type { HrSeveranceInput, HrSeveranceService, HrSeveranceEstimate, HrSeveranceSnapshot } from "./hr-severance-fields.js";
 export type { HrSeveranceInput, HrSeveranceEstimate, HrSeveranceSnapshot } from "./hr-severance-fields.js";
@@ -110,8 +111,25 @@ export async function estimateHrSeverance(db: Database, employmentId: string, la
       if (!issue) {
         const lines = await db.select().from(hrPayslipLines).where(eq(hrPayslipLines.payslipId, candidates[0]!.payslipId));
         if (!lines.some((line) => line.lineKey === "base_salary")) issue = "缺少本薪明細";
+        if (!lines.some((line) => line.lineKey === "attendance_summary")) issue = "缺少可覆核的出勤摘要";
+        // 本薪的 payBasis 是月初標籤，零收入的月中時薪／日薪區段也必須納入資格判斷。
+        const versions = await db.select({ payBasis: hrCompensationVersions.payBasis, validFrom: hrCompensationVersions.validFrom, validTo: hrCompensationVersions.validTo, voidedAt: hrCompensationVersions.voidedAt })
+          .from(hrPayslipCompensationLinks).innerJoin(hrCompensationVersions, eq(hrCompensationVersions.id, hrPayslipCompensationLinks.compensationVersionId))
+          .where(and(eq(hrPayslipCompensationLinks.payslipId, candidates[0]!.payslipId), eq(hrCompensationVersions.employmentId, employmentId)));
+        const monthEnd = shiftMonths(month, 1);
+        if (versions.some((version) => version.payBasis !== "monthly" || version.voidedAt !== null)) issue = "全月敘薪含非月薪或已作廢來源，須人工覆核平均工資";
+        for (let day = month; day < monthEnd; day = nextDay(day)) {
+          if (versions.filter((version) => version.validFrom <= day && (version.validTo === null || version.validTo > day) && version.voidedAt === null).length !== 1) { issue = "無法確認全月唯一且完整的敘薪來源"; break; }
+        }
         for (const line of lines) {
-          if (line.lineKey === "attendance_summary" || line.lineKey === "labor_insurance" || line.lineKey === "health_insurance") continue;
+          if (line.lineKey === "attendance_summary") {
+            try {
+              const explanation = JSON.parse(line.explanationJson) as { missingPunchDays?: number } | null;
+              if (explanation?.missingPunchDays !== 0) issue = "歷史薪資有缺卡或未確認的出勤摘要，須人工覆核平均工資";
+            } catch { issue = "歷史薪資出勤摘要無法解析"; }
+            continue;
+          }
+          if (line.lineKey === "labor_insurance" || line.lineKey === "health_insurance") continue;
           if (line.lineKey === "base_salary") {
             try {
               const explanation = JSON.parse(line.explanationJson) as { payBasis?: string };

@@ -478,6 +478,39 @@ describe("資遣費自動試算與手動調整", () => {
     expect((await previewSeverance(plan.severanceCalculation, "2026-04-01")).automaticMinor).toBe(905000);
   });
 
+  it.each(["daily", "hourly"] as const)("月初月薪、月中轉 %s，即使該區段零收入也不能自動取月平均", async (payBasis) => {
+    await approvedSixMonths(async () => {
+      d1.sqlite.prepare("UPDATE hr_compensation_versions SET valid_to='2025-10-16' WHERE id='salary'").run();
+      await db().insert(hrCompensationVersions).values([
+        { id: "midmonth-nonmonthly", employmentId, versionNumber: 2, validFrom: "2025-10-16", validTo: "2025-11-01", payBasis, baseAmountMinor: payBasis === "hourly" ? 20000 : 120000, createdBy: "admin" },
+        { id: "monthly-again", employmentId, versionNumber: 3, validFrom: "2025-11-01", payBasis: "monthly", baseAmountMinor: 3600000, createdBy: "admin" },
+      ]);
+      if (payBasis === "hourly") for (let day = 16; day <= 31; day += 1) {
+        d1.sqlite.prepare("INSERT INTO hr_monthly_hourly_entries (id, employment_id, work_date, no_work, created_by, updated_by) VALUES (?, ?, ?, 1, 'admin', 'admin')").run(`no-hourly-work-${day}`, employmentId, `2025-10-${day}`);
+      }
+    });
+    const first = d1.sqlite.prepare("SELECT l.explanation_json AS json FROM hr_payslip_lines l JOIN hr_payslips p ON p.id=l.payslip_id JOIN hr_payroll_runs r ON r.id=p.payroll_run_id JOIN hr_payroll_periods m ON m.id=r.payroll_period_id WHERE p.employment_id=? AND m.period_key='2025-10' AND l.line_key='base_salary'").get(employmentId) as { json: string };
+    expect(JSON.parse(first.json).payBasis).toBe("monthly");
+    const estimate = await previewSeverance({}, "2026-04-01");
+    expect(estimate.automaticMinor).toBeNull();
+    expect(estimate.wageMonths[0]!.issue).toContain("非月薪");
+    expect((await previewSeverance(plan.severanceCalculation, "2026-04-01")).automaticMinor).toBe(905000);
+  });
+
+  it.each([false, true])("已核定歷史出勤 paired=%s：缺卡不能被已核定標籤掩蓋，完整雙卡仍可自動取平均", async (paired) => {
+    await approvedSixMonths(() => {
+      d1.sqlite.prepare("INSERT INTO hr_clock_events (id, employee_user_id, employment_id, idempotency_key, event_kind, occurred_at) VALUES ('historical-in', 'employee', ?, 'historical-in', 'clock_in', '2025-10-15 01:00:00')").run(employmentId);
+      if (paired) d1.sqlite.prepare("INSERT INTO hr_clock_events (id, employee_user_id, employment_id, idempotency_key, event_kind, occurred_at) VALUES ('historical-out', 'employee', ?, 'historical-out', 'clock_out', '2025-10-15 10:00:00')").run(employmentId);
+    });
+    const estimate = await previewSeverance({}, "2026-04-01");
+    expect(estimate.automaticMinor).toBe(paired ? 905000 : null);
+    if (paired) expect(estimate.wageMonths[0]!.issue).toBeNull();
+    else {
+      expect(estimate.wageMonths[0]!.issue).toContain("缺卡");
+      expect((await previewSeverance(plan.severanceCalculation, "2026-04-01")).automaticMinor).toBe(905000);
+    }
+  });
+
   it("年資更正後，原手動核定案件亦須重新覆核，不沿用失效原試算", async () => {
     await offboard();
     d1.sqlite.prepare("UPDATE hr_employment_service_periods SET service_start_on='2025-01-01' WHERE employment_id=?").run(employmentId);
