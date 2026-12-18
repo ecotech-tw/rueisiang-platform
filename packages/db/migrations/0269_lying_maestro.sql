@@ -1,0 +1,1 @@
+ALTER TABLE `hr_offboardings` ADD `severance_calculation_json` text;

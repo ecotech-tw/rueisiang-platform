@@ -36,7 +36,7 @@ function totalMinor(adjustment: PayrollAdjustment) {
 }
 function asPersonnelOptions(employees: Employee[]): PersonnelWithEmployment[] {
   return employees.filter((person): person is PersonnelWithEmployment => Boolean(person.employmentId)
-    && (person.personKind === "worker" || person.userStatus === "active" || person.userStatus === "invited"));
+    && (person.personKind === "worker" || person.userStatus === "active" || person.userStatus === "invited" || person.employmentStatus === "inactive"));
 }
 function initialItems(adjustment?: PayrollAdjustment): AdjustmentItemDraft[] {
   if (adjustment?.items.length) return adjustment.items.map((item, index) => ({
@@ -48,11 +48,13 @@ function initialItems(adjustment?: PayrollAdjustment): AdjustmentItemDraft[] {
   return [{ key: crypto.randomUUID(), itemName: "", direction: "earning", amount: "" }];
 }
 
-function PayrollAdjustmentDialog({
+export function PayrollAdjustmentDialog({
   employees,
   employeesPending,
   employeesError,
   adjustment,
+  initialEmploymentId,
+  initialPeriodKey,
   onClose,
   onSuccess,
 }: {
@@ -60,13 +62,15 @@ function PayrollAdjustmentDialog({
   employeesPending: boolean;
   employeesError: Error | null;
   adjustment?: PayrollAdjustment;
+  initialEmploymentId?: string;
+  initialPeriodKey?: string;
   onClose: () => void;
   onSuccess: () => void;
 }) {
   const personnelOptions = asPersonnelOptions(employees);
   const currentPeriod = taipeiMonth();
-  const defaultEffective = adjustment?.effectivePeriodKey ?? currentPeriod;
-  const [employmentId, setEmploymentId] = useState(adjustment?.employmentId ?? "");
+  const defaultEffective = adjustment?.effectivePeriodKey ?? initialPeriodKey ?? currentPeriod;
+  const [employmentId, setEmploymentId] = useState(adjustment?.employmentId ?? initialEmploymentId ?? "");
   const [effectivePeriodKey, setEffectivePeriodKey] = useState(defaultEffective);
   const [reason, setReason] = useState(adjustment?.reason ?? "");
   const [items, setItems] = useState<AdjustmentItemDraft[]>(() => initialItems(adjustment));

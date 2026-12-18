@@ -1,6 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { HR_PROFILE_FIELDS, emptyHrPersonalData, type HrPersonalData, type HrProfileField } from "@rueisiang/db/hr-profile-fields";
-import { ConfirmDialog } from "../../shell/ConfirmDialog.js";
 import { Alert, Button, FieldGrid, Panel, SelectField, StatusBadge, TextField } from "../../ui/index.js";
 import { useHrQuery, useHrWrite, type NamedOption, type Profile } from "./api.js";
 
@@ -21,20 +20,17 @@ function PersonalFields({ group, data, editing, onChange }: { group: "basic" | "
   })}</>;
 }
 
-export function EmployeeProfile({ profile, canRead, canWrite, onSaved }: { profile: Profile; canRead: boolean; canWrite: boolean; onSaved: () => void }) {
+export function EmployeeProfile({ profile, canRead, canWrite, onSaved, onOffboard }: { profile: Profile; canRead: boolean; canWrite: boolean; onSaved: () => void; onOffboard?: () => void }) {
   const employment = profile.employments.find((job) => !job.archivedAt) ?? profile.employments[0];
   const active = Boolean(employment && !employment.archivedAt);
   const [editing, setEditing] = useState<EditGroup | null>(null);
   const [personal, setPersonal] = useState<HrPersonalData>(() => ({ ...emptyHrPersonalData(), ...profile.personalData }));
   const [values, setValues] = useState(() => ({ legalName: profile.employee.legalName, employeeNumber: profile.employee.employeeNumber, position: profile.employee.position, supervisorUserId: profile.employee.supervisorUserId ?? "", serviceStartOn: employment?.serviceStartOn ?? "" }));
   const [expectedRevision, setExpectedRevision] = useState(employment?.revision ?? 0);
-  const [confirmArchive, setConfirmArchive] = useState(false);
   const [photoBusy, setPhotoBusy] = useState(false);
-  const closeArchiveRef = useRef<((afterClose?: () => void) => void) | null>(null);
   const save = useHrWrite();
-  const archive = useHrWrite();
   const supervisors = useHrQuery<{ users: NamedOption[] }>(`/supervisor-candidates?exclude=${encodeURIComponent(profile.employee.userId ?? "")}`, canWrite && (editing === "company"));
-  const pending = save.isPending || archive.isPending || photoBusy;
+  const pending = save.isPending || photoBusy;
   const reset = () => {
     setPersonal({ ...emptyHrPersonalData(), ...profile.personalData });
     setValues({ legalName: profile.employee.legalName, employeeNumber: profile.employee.employeeNumber, position: profile.employee.position, supervisorUserId: profile.employee.supervisorUserId ?? "", serviceStartOn: employment?.serviceStartOn ?? "" });
@@ -70,7 +66,7 @@ export function EmployeeProfile({ profile, canRead, canWrite, onSaved }: { profi
   const savedPersonal = { ...emptyHrPersonalData(), ...profile.personalData };
   return <>
     <Panel id="employee-photo" title="員工大頭貼">
-      {profile.personalData !== undefined && employment ? <EmployeePhoto employmentId={employment.id} revision={employment.revision} name={profile.employee.legalName} photo={profile.photo} canWrite={canWrite && active} disabled={editing !== null || save.isPending || archive.isPending} onBusyChange={setPhotoBusy} onSaved={onSaved} /> : <p className="text-muted">員工大頭貼僅限全平台 HR 管理者查看。</p>}
+      {profile.personalData !== undefined && employment ? <EmployeePhoto employmentId={employment.id} revision={employment.revision} name={profile.employee.legalName} photo={profile.photo} canWrite={canWrite && active} disabled={editing !== null || save.isPending} onBusyChange={setPhotoBusy} onSaved={onSaved} /> : <p className="text-muted">員工大頭貼僅限全平台 HR 管理者查看。</p>}
     </Panel>
     <Panel id="employee-basic" title="基本資料" actions={editButton("basic")}>
       {editing === "basic" ? <form className="grid gap-4" onSubmit={submit}><FieldGrid as="fieldset" disabled={pending}>
@@ -102,10 +98,8 @@ export function EmployeeProfile({ profile, canRead, canWrite, onSaved }: { profi
         <div><dt>帳號狀態</dt><dd>{profile.employee.userStatus === "active" ? "啟用中" : profile.employee.userStatus === "invited" ? "待啟用" : "已停用"}</dd></div>
       </ProfileGrid>}
       <p className="text-muted">公司 Email 與帳號名稱由平台帳號管理；在職與帳號啟用狀態分開。</p>
-      {canWrite && employment && editing === null ? <div className="flex justify-end gap-2">{active ? <Button variant="danger" icon="archive" disabled={pending} onClick={() => { archive.reset(); setConfirmArchive(true); }}>設為未在職</Button> : <Button icon="plus" tone="success" mobileIconOnly onClick={() => begin("reactivate")}>恢復在職</Button>}</div> : null}
+      {employment?.offboardedOn ? <p className="text-muted">契約最後一天：{employment.offboardedOn}。正式離職任職保留供歷史結算，不沿用原任職恢復。</p> : null}
+      {canWrite && employment && editing === null ? <div className="flex justify-end gap-2">{active ? onOffboard ? <Button variant="secondary" tone="danger" icon="archive" disabled={pending} onClick={onOffboard}>辦理離職</Button> : <p className="text-muted">離職與帳號停用請由全平台 HR 管理者辦理。</p> : !employment.offboardedOn ? <Button icon="plus" tone="success" mobileIconOnly onClick={() => begin("reactivate")}>恢復在職</Button> : null}</div> : null}
     </Panel>
-    {confirmArchive && employment ? <ConfirmDialog title="將員工設為未在職？" confirmLabel="設為未在職" pending={archive.isPending} closeRequestRef={closeArchiveRef} onCancel={() => setConfirmArchive(false)} onConfirm={() => archive.mutate({ path: `/employments/${employment.id}/archive`, method: "POST", values: { revision: employment.revision } }, { onSuccess: () => { (closeArchiveRef.current ?? ((afterClose?: () => void) => { setConfirmArchive(false); afterClose?.(); }))(onSaved); } })}>
-      <p>這會將 <strong>{profile.employee.legalName}</strong> 移到未在職名單，不會刪除基本、聯絡、敘薪、保險與出勤紀錄；之後可恢復在職。</p>{archive.error ? <Alert tone="danger">{archive.error.message}</Alert> : null}
-    </ConfirmDialog> : null}
   </>;
 }

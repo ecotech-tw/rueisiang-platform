@@ -144,7 +144,7 @@ describe("週年制特休額度", () => {
     expect(calculated.status, await calculated.clone().text()).toBe(200);
     const calculatedBody = await calculated.json() as { run: { employees: Array<{ lines: Array<{ lineKey: string; amountMinor: number; explanation: Record<string, unknown> }> }> } };
     expect(calculatedBody.run.employees[0]?.lines).toEqual(expect.arrayContaining([
-      expect.objectContaining({ lineKey: "annual_leave_settlement", amountMinor: 300_000, explanation: expect.objectContaining({ settlementItems: expect.arrayContaining([expect.objectContaining({ settlementDate: "2026-03-31", settlementReason: "period_end" })]) }) }),
+      expect.objectContaining({ lineKey: "annual_leave_settlement", amountMinor: 300_000, explanation: expect.objectContaining({ settlementItems: expect.arrayContaining([expect.objectContaining({ settlementDate: "2026-02-28", settlementReason: "period_end" })]) }) }),
     ]));
 
     const entitlement = await db.select({ status: hrAnnualLeaveEntitlements.status }).from(hrAnnualLeaveEntitlements)

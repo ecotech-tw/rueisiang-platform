@@ -51,7 +51,7 @@ async function ensureNotFromExpense(db: Database, adjustmentId: string) {
   if (row && !Boolean(row.ok)) throw new HrError(409, FROM_EXPENSE_MESSAGE);
 }
 async function ensureEmployment(db: Database, employmentId: string) {
-  const [row] = await db.select({ id: hrEmployments.id }).from(hrEmployments).where(and(eq(hrEmployments.id, employmentId), sql`${hrEmployments.archivedAt} IS NULL`)).limit(1);
+  const [row] = await db.select({ id: hrEmployments.id }).from(hrEmployments).where(and(eq(hrEmployments.id, employmentId), sql`(${hrEmployments.archivedAt} IS NULL OR EXISTS (SELECT 1 FROM hr_offboardings WHERE employment_id=${employmentId}))`)).limit(1);
   if (!row) throw new HrError(404, "找不到任職紀錄。 ");
 }
 

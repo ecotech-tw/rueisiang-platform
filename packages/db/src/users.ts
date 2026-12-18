@@ -85,7 +85,7 @@ export async function recordLogin(
       lastLoginAt: sql`CURRENT_TIMESTAMP`,
       updatedAt: sql`CURRENT_TIMESTAMP`,
     })
-    .where(eq(users.id, userId));
+    .where(and(eq(users.id, userId), ne(users.status, "disabled")));
 }
 
 /**

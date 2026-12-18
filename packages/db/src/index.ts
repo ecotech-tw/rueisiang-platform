@@ -54,7 +54,7 @@ export {
   type HrAnnualLeaveAdjustmentInput, type HrAnnualLeaveAllocation, type HrAnnualLeaveAllocationInput, type HrAnnualLeaveBackfillOptions, type HrAnnualLeaveSettlementCandidate,
 } from "./hr-annual-leave.js";
 export {
-  cancelHrFormRequest, checkHrSelfClockCorrection, createAndSubmitHrClockCorrection, createHrFormRequest, deleteHrFormRequestDraft, getHrFormRequest, listHrFormApprovers, listHrFormRequests, listHrFormRequestsForHr, reviewHrFormRequest,
+  cancelHrFormRequest, checkHrSelfClockCorrection, createAndSubmitHrClockCorrection, createHrFormRequest, createHrOffboardingClockCorrection, deleteHrFormRequestDraft, getHrFormRequest, listHrFormApprovers, listHrFormRequests, listHrFormRequestsForHr, reviewHrFormRequest,
   submitHrFormRequest, updateHrFormRequest,
   type HrFormRequestEventKind, type HrFormRequestInput, type HrFormRequestStatus,
 } from "./hr-requests.js";
@@ -81,6 +81,8 @@ export {
   createHrPayrollAdjustment, deleteHrPayrollAdjustment, listHrPayrollAdjustments, listHrPayrollAdjustmentsForPeriod, updateHrPayrollAdjustment,
   type HrPayrollAdjustmentInput, type HrPayrollAdjustmentItemInput,
 } from "./hr-payroll-adjustments.js";
+export { estimateHrSeverance, calculateSeveranceBases, severanceService, type HrSeveranceInput, type HrSeveranceEstimate, type HrSeveranceSnapshot } from "./hr-severance.js";
+export { createHrOffboarding, getHrOffboarding, getHrOffboardingChecks, updateHrOffboardingPlan, recordHrOffboardingPayment, type HrOffboardingInput, type HrOffboardingPlan } from "./hr-offboarding.js";
 export {
   HrError, archiveHrEmployment, assignHrEmployee, createHrAssignment,
   endHrAssignment, getHrEmployee, getHrPerson, getHrSelf, requireHrSelfEmployment, isHrAdministrator, isHrEmployee, isHrSupportWorker, isHrSelfServiceUser, getHrSelfServiceKind, getHrWorkerAccount, linkHrWorkerAccount, updateHrEmploymentPosition, updateHrEmploymentServicePeriod,
