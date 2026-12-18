@@ -1,10 +1,11 @@
-import { and, asc, desc, eq, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ne, or, sql, type SQL } from "drizzle-orm";
 import type { Database } from "./client.js";
 import { HrError, hrEmployeeName, hrEmployeeNumberOrder, writeHrMutation, type HrActor } from "./hr-people.js";
 import { insertHrNotification } from "./hr-notifications.js";
 import { hrFormRequests } from "./schema/hr-requests.js";
 import { hrEmployments } from "./schema/hr-people.js";
 import { users } from "./schema/auth.js";
+import { payrollAdjustmentCanEdit } from "./hr-payroll-adjustments.js";
 
 export type HrFormRequestStatus = "draft" | "pending" | "approved" | "rejected" | "cancelled";
 export type HrFormRequestEventKind = "clock_in" | "clock_out";
@@ -148,6 +149,36 @@ export async function createHrFormRequest(db: Database, input: HrFormRequestInpu
     RETURNING id`, id, actor, "hr_form_request_created", "申請單資料不合法，請重新確認。");
 }
 
+function clockCorrectionApprovalStatements(id: string, current: Pick<HrFormRequestInput, "employeeUserId" | "requestedEventKind" | "requestedAt" | "reason"> & { employmentId: string }, reviewWhere: SQL, reviewerUserId: string, comment: string) {
+  const eventId = crypto.randomUUID();
+  return [
+    sql`INSERT INTO hr_clock_events
+      (id, employee_user_id, employment_id, source_kind, idempotency_key, correction_request_id, event_kind, recorded_by, manual_reason, occurred_at, received_at)
+      SELECT ${eventId}, ${current.employeeUserId}, ${current.employmentId}, 'manual', ${`form-correction:${id}`}, ${id}, ${current.requestedEventKind}, ${reviewerUserId}, ${current.reason}, ${current.requestedAt}, CURRENT_TIMESTAMP
+      FROM hr_form_requests WHERE ${reviewWhere} AND corrected_clock_event_id IS NULL RETURNING id`,
+    sql`UPDATE hr_form_requests SET status='approved', corrected_clock_event_id=${eventId}, reviewed_at=CURRENT_TIMESTAMP, review_comment=${comment.trim()}, updated_at=CURRENT_TIMESTAMP
+      WHERE ${reviewWhere} AND corrected_clock_event_id IS NULL RETURNING id`,
+  ];
+}
+
+/** 離職後才發現漏卡時，由 HR 代登並核定原任職期間的歷史事件，不必重新啟用員工。 */
+export async function createHrOffboardingClockCorrection(db: Database, employmentId: string, input: Omit<HrFormRequestInput, "employeeUserId" | "approverUserId">, actor: HrActor) {
+  validateRequestedAt(input.correctionDate, input.requestedAt);
+  if (!input.reason.trim() || input.reason.length > 1000 || !["clock_in", "clock_out"].includes(input.requestedEventKind)) throw new HrError(400, "請填寫補打卡類型及代登核定原因（最多 1000 字）。 ");
+  const [employee] = await db.select({ userId: hrEmployments.employeeUserId }).from(hrEmployments).where(and(eq(hrEmployments.id, employmentId), eq(hrEmployments.personKind, "employee"))).limit(1);
+  if (!employee?.userId) throw new HrError(404, "找不到正式員工任職。 ");
+  if (employee.userId === actor.id) throw new HrError(409, "不能替自己核定補打卡。 ");
+  const id = crypto.randomUUID();
+  const insert = sql`INSERT INTO hr_form_requests (id, employee_user_id, employment_id, form_kind, status, correction_date, requested_event_kind, requested_at, reason, approver_user_id, submitted_at)
+    SELECT ${id}, ${employee.userId}, ${employmentId}, 'clock_correction', 'pending', ${input.correctionDate}, ${input.requestedEventKind}, ${input.requestedAt}, ${input.reason.trim()}, ${actor.id}, CURRENT_TIMESTAMP
+    WHERE EXISTS (SELECT 1 FROM hr_offboardings d JOIN hr_employment_service_periods s ON s.employment_id=d.employment_id WHERE d.employment_id=${employmentId} AND ${input.correctionDate} >= s.service_start_on AND ${input.correctionDate} <= d.last_day)
+      AND ${payrollAdjustmentCanEdit(employmentId, input.correctionDate.slice(0, 7))}
+      AND NOT EXISTS (SELECT 1 FROM hr_form_requests WHERE employment_id=${employmentId} AND status IN ('pending', 'approved') AND requested_event_kind=${input.requestedEventKind} AND requested_at=${input.requestedAt})
+      AND NOT EXISTS (SELECT 1 FROM hr_clock_events WHERE employment_id=${employmentId} AND event_kind=${input.requestedEventKind} AND occurred_at=${input.requestedAt}) RETURNING id`;
+  await writeHrMutation(db, [insert, ...clockCorrectionApprovalStatements(id, { ...input, employeeUserId: employee.userId, employmentId }, sql`id=${id} AND status='pending'`, actor.id, "HR 離職結算代登並核定")], employmentId, actor, "offboarding_clock_corrected", "補打卡不在原任職期間、已有同一事件／申請，或該月份已確定發放。", { activity: { summary: "離職歷史補打卡由 HR 代登核定", payload: { requestId: id, correctionDate: input.correctionDate, eventKind: input.requestedEventKind } } });
+  return { id };
+}
+
 export type HrSelfClockCorrectionInput = Omit<HrFormRequestInput, "approverUserId">;
 
 /**
@@ -266,17 +297,8 @@ export async function reviewHrFormRequest(db: Database, id: string, reviewerUser
   // 封存只阻止新的申請，不阻止核准既有的補打卡歷史；事件仍指向原 employmentId。
   const reviewWhere = sql`id=${id} AND status='pending' ${allowAny ? sql`` : sql`AND approver_user_id=${reviewerUserId}`}`;
   if (decision === "approved") {
-    const eventId = crypto.randomUUID();
-    const update = sql`UPDATE hr_form_requests SET
-      status='approved', corrected_clock_event_id=${eventId}, reviewed_at=CURRENT_TIMESTAMP, review_comment=${comment.trim()}, updated_at=CURRENT_TIMESTAMP
-      WHERE ${reviewWhere} AND corrected_clock_event_id IS NULL RETURNING id`;
     await writeHrMutation(db, [
-      sql`INSERT INTO hr_clock_events
-        (id, employee_user_id, employment_id, source_kind, idempotency_key, correction_request_id, event_kind, recorded_by, manual_reason, occurred_at, received_at)
-        SELECT ${eventId}, ${current.employeeUserId}, ${current.employmentId}, 'manual', ${`form-correction:${id}`}, ${id}, ${current.requestedEventKind}, ${reviewerUserId}, ${current.reason}, ${current.requestedAt}, CURRENT_TIMESTAMP
-        FROM hr_form_requests
-        WHERE ${reviewWhere} AND corrected_clock_event_id IS NULL RETURNING id`,
-      update,
+      ...clockCorrectionApprovalStatements(id, current, reviewWhere, reviewerUserId, comment),
       insertHrNotification({
         userId: current.employeeUserId, sourceKey: `clock-correction:${id}:reviewed:approved`, kind: "request_reviewed", entityKind: "clock_correction", entityId: id,
         title: "補打卡申請已核准", body: comment.trim() || "正式打卡紀錄已建立，請回到出勤日曆查看。",

@@ -127,7 +127,10 @@ export async function createHrOffboarding(db: Database, employmentId: string, in
     sql`UPDATE hr_employments SET archived_at=CURRENT_TIMESTAMP, revision=revision+1, updated_at=CURRENT_TIMESTAMP
       WHERE id=${employmentId} AND archived_at IS NULL AND revision=${input.revision}
       AND NOT EXISTS (SELECT 1 FROM hr_payslips p JOIN hr_payroll_runs r ON r.id=p.payroll_run_id JOIN hr_payroll_periods m ON m.id=r.payroll_period_id WHERE p.employment_id=${employmentId} AND m.period_key >= ${input.lastDay.slice(0, 7)})
-      AND NOT EXISTS (SELECT 1 FROM hr_payroll_jobs WHERE status IN ('queued', 'calculating')) RETURNING id`,
+      AND NOT EXISTS (SELECT 1 FROM hr_payroll_jobs j WHERE j.status IN ('queued', 'calculating')
+        AND json_extract(j.calculation_input_json, '$.periodKey') >= ${input.lastDay.slice(0, 7)}
+        AND (json_type(j.calculation_input_json, '$.employeeUserIds') IS NULL OR json_type(j.calculation_input_json, '$.employeeUserIds') = 'null'
+          OR EXISTS (SELECT 1 FROM json_each(j.calculation_input_json, '$.employeeUserIds') WHERE value=${employee.userId}))) RETURNING id`,
     sql`UPDATE users SET status='disabled', invitation_token_hash=NULL, invitation_expires_at=NULL, updated_at=CURRENT_TIMESTAMP
       WHERE id=${employee.userId} AND (NOT EXISTS (SELECT 1 FROM user_role_assignments a JOIN roles r ON r.id=a.role_id WHERE a.user_id=${employee.userId} AND r.role_key='admin')
         OR EXISTS (SELECT 1 FROM users u JOIN user_role_assignments a ON a.user_id=u.id JOIN roles r ON r.id=a.role_id WHERE u.id<>${employee.userId} AND u.status='active' AND r.role_key='admin')) RETURNING id`,
@@ -160,7 +163,9 @@ export async function recordHrOffboardingPayment(db: Database, employmentId: str
   if (input.paidOn < departure.lastDay) throw new HrError(400, "最後結算付款日不能早於契約最後一天。 ");
   await writeHrMutation(db, sql`UPDATE hr_offboardings SET paid_run_id=${input.runId}, paid_on=${input.paidOn}, payment_reference=${input.paymentReference.trim()}, paid_by=${actor.id}, revision=revision+1, updated_at=CURRENT_TIMESTAMP
     WHERE employment_id=${employmentId} AND revision=${input.revision} AND paid_run_id IS NULL
-      AND EXISTS (SELECT 1 FROM hr_payroll_closed_employees c JOIN hr_payroll_runs r ON r.id=c.payroll_run_id WHERE c.employment_id=${employmentId} AND c.period_key=${departure.lastDay.slice(0, 7)} AND c.payroll_run_id=${input.runId} AND r.status='closed' AND EXISTS (SELECT 1 FROM hr_payslips p WHERE p.payroll_run_id=r.id AND p.employment_id=${employmentId} AND p.net_minor >= 0)) RETURNING employment_id`, employmentId, actor, "offboarding_payment_recorded", "必須先確定發放正確的離職薪資，或付款已登記／版本已變更。", { activity: { summary: "離職結算付款已登記", payload: { runId: input.runId, paidOn: input.paidOn } } });
+      AND EXISTS (SELECT 1 FROM hr_payroll_closed_employees c JOIN hr_payroll_runs r ON r.id=c.payroll_run_id WHERE c.employment_id=${employmentId} AND c.period_key=${departure.lastDay.slice(0, 7)} AND c.payroll_run_id=${input.runId} AND r.status IN ('ready', 'closed')
+        AND NOT EXISTS (SELECT 1 FROM hr_payroll_withdrawals w WHERE w.payroll_run_id=r.id)
+        AND NOT EXISTS (SELECT 1 FROM hr_payroll_record_withdrawals w WHERE w.payroll_run_id=r.id AND w.person_kind='employee' AND w.person_id=${employmentId}) AND EXISTS (SELECT 1 FROM hr_payslips p WHERE p.payroll_run_id=r.id AND p.employment_id=${employmentId} AND p.net_minor >= 0)) RETURNING employment_id`, employmentId, actor, "offboarding_payment_recorded", "必須先確定發放正確的離職薪資，或付款已登記／版本已變更。", { activity: { summary: "離職結算付款已登記", payload: { runId: input.runId, paidOn: input.paidOn } } });
   return { id: employmentId };
 }
 

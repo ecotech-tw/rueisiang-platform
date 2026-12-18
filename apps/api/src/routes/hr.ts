@@ -1,6 +1,6 @@
 import { DEVICE_SESSION_COOKIE, SESSION_COOKIE, can, clearCookie, readCookie, verifySession } from "@rueisiang/auth";
 import {
-  createHrOffboarding, getHrOffboarding, updateHrOffboardingPlan, recordHrOffboardingPayment, type HrOffboardingPlan,
+  createHrOffboarding, getHrOffboarding, createHrOffboardingClockCorrection, updateHrOffboardingPlan, recordHrOffboardingPayment, type HrOffboardingPlan,
   AccountingError, cancelMyExpense, isMyExpense, listExpenseEditHistory, listExpenseFormOptions, listMyExpenses, resolveExpenseSubmitter,
   HrError, HrInsuranceRateError, HrRfidError, HR_ATTENDANCE_LOCATION_PAGE_SIZES, HR_EMPLOYEE_PAGE_SIZES, archiveHrEmployment, assignHrEmployee, beginHrRfidEnrollment, cancelHrRfidEnrollment, checkHrClockLocation, confirmHrRfidEnrollment, createHrAssignment, createHrAttendanceLocation, createHrAttendanceLocationAssignment, createHrClockEvent,
   cancelHrFormRequest, createHrCompensationVersion, deleteHrFormRequestDraft, voidHrCompensationVersion, createHrFormRequest, createHrInsuranceVersions, voidHrInsuranceVersions, endHrAssignment, endHrAttendanceLocationAssignment, getHrAttendanceLocation, getHrClockCalendar, getHrClockMapCenters, getHrOverview, getHrPerson,
@@ -1848,6 +1848,12 @@ export const hr = new Hono<AppEnv>()
     const payDate = date(input, "payDate")!;
     if (payDate < detail.departure.lastDay) throw new HTTPException(400, { message: "最後結算發薪日不能早於契約最後一天。" });
     return c.json({ run: await calculateHrPayroll(c.get("db"), { periodKey: detail.departure.lastDay.slice(0, 7), employeeUserIds: [detail.employee.userId], workerIds: [], payDate, runName: "離職結算" }, c.get("user")) }, 201);
+  })
+  .post("/employments/:id/offboarding/clock-correction", requirePermission("hr:request:review"), requirePermission("hr:employee:write"), requireOffboardingAdmin, async (c) => {
+    const input = await body(c);
+    const eventKind = input.requestedEventKind;
+    if (eventKind !== "clock_in" && eventKind !== "clock_out") throw new HTTPException(400, { message: "補打卡類型不正確。" });
+    return c.json(await createHrOffboardingClockCorrection(c.get("db"), c.req.param("id"), { ...requestedAt(input), requestedEventKind: eventKind, reason: text(input, "reason", "代登核定原因", 1000) }, c.get("user")), 201);
   })
   .post("/employments/:id/offboarding/payment", requirePermission("hr:payroll:calculate"), requireOffboardingAdmin, async (c) => {
     const input = await body(c);

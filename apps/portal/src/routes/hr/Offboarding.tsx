@@ -28,17 +28,17 @@ function today() {
 function money(minor: number) { return `NT$ ${(minor / 100).toLocaleString("zh-TW", { maximumFractionDigits: 2 })}`; }
 const REASON_LABEL = { resignation: "自願離職", severance: "資遣", other: "其他法定終止事由" } as const;
 
-export function OffboardingChecks({ checks }: { checks: OffboardingCheck[] }) {
+export function OffboardingChecks({ checks, onCorrectClock }: { checks: OffboardingCheck[]; onCorrectClock?: () => void }) {
   return <ul className="m-0 grid list-none gap-0 p-0 divide-y divide-soft-line" aria-label="離職結算待辦">
     {checks.map((check) => <li key={check.key} className="flex items-center justify-between gap-4 py-3 max-[760px]:items-start">
-      <span className="min-w-0 text-[13px]">{check.label}{check.count > 0 ? <Link className="ml-2 text-brand-dark underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-secondary" to={check.href}>前往處理</Link> : null}</span>
+      <span className="min-w-0 text-[13px]">{check.label}{check.count > 0 ? check.key === "missing_punch" && onCorrectClock ? <Button variant="text" onClick={onCorrectClock}>HR 補登歷史打卡</Button> : <Link className="ml-2 text-brand-dark underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-secondary" to={check.href}>前往處理</Link> : null}</span>
       <StatusBadge tone={check.count ? check.blocking ? "danger" : "warning" : "success"}>{check.count ? `${check.count} 筆${check.blocking ? "待處理" : "須覆核"}` : "無待辦"}</StatusBadge>
     </li>)}
   </ul>;
 }
 
 export function OffboardingPlanDialog({ profile, employment, detail, onClose, onSaved }: { profile: Profile; employment: Employment; detail: OffboardingDetail; onClose: () => void; onSaved: () => void }) {
-  const departure = detail.departure;
+  const [departure] = useState(detail.departure);
   const [lastDay, setLastDay] = useState(departure?.lastDay ?? today());
   const [reason, setReason] = useState<Departure["reason"]>(departure?.reason ?? "resignation");
   const [note, setNote] = useState(departure?.note ?? "");
@@ -104,6 +104,25 @@ export function OffboardingPlanDialog({ profile, employment, detail, onClose, on
   </Dialog>;
 }
 
+function HistoricalClockDialog({ employment, departure, onClose, onSaved }: { employment: Employment; departure: Departure; onClose: () => void; onSaved: () => void }) {
+  const [date, setDate] = useState(departure.lastDay);
+  const [time, setTime] = useState("18:00");
+  const [kind, setKind] = useState("clock_out");
+  const [reason, setReason] = useState("");
+  const save = useHrWrite();
+  const closeRef = useRef<(() => void) | null>(null);
+  return <Dialog title="HR 補登離職前歷史打卡" width={560} manageFocus onClose={onClose} closeRequestRef={closeRef} closeDisabled={save.isPending} formProps={{ onSubmit: (event) => {
+    event.preventDefault();
+    save.mutate({ path: `/employments/${encodeURIComponent(employment.id)}/offboarding/clock-correction`, method: "POST", values: { correctionDate: date, requestedTime: time, requestedEventKind: kind, reason } }, { onSuccess: () => { onSaved(); (closeRef.current ?? onClose)(); } });
+  } }} actions={<Button type="submit" tone="info" icon="check" loading={save.isPending}>核定並新增歷史打卡</Button>}>
+    <Alert tone="warning">僅限原任職期間已發生的出勤，由 HR 代登並直接核定，保留原因、操作人與原始事件，不需要恢復帳號。不得填寫未來時間或已確定發放月份；已有試算需刪除重算。</Alert>
+    <fieldset disabled={save.isPending} className="m-0 grid min-w-0 gap-4 border-0 p-0"><FieldGrid columns={2}><TextField label="補登日期" type="date" required min={employment.serviceStartOn ?? undefined} max={departure.lastDay} value={date} onChange={(event) => setDate(event.target.value)} /><TextField label="補登時間（台北時間）" type="time" required value={time} onChange={(event) => setTime(event.target.value)} /></FieldGrid>
+    <SelectField label="打卡類型" value={kind} options={[{ value: "clock_in", label: "上班" }, { value: "clock_out", label: "下班" }]} onChange={(event) => setKind(event.target.value)} />
+    <TextField label="代登核定原因" required maxLength={1000} value={reason} onChange={(event) => setReason(event.target.value)} /></fieldset>
+    {save.error ? <Alert tone="danger">{save.error.message}</Alert> : null}
+  </Dialog>;
+}
+
 function PaymentDialog({ employmentId, departure, runId, amountMinor, onClose, onSaved }: { employmentId: string; departure: Departure; runId: string; amountMinor: number; onClose: () => void; onSaved: () => void }) {
   const save = useHrWrite();
   const [paidOn, setPaidOn] = useState(today());
@@ -111,8 +130,8 @@ function PaymentDialog({ employmentId, departure, runId, amountMinor, onClose, o
   const closeRef = useRef<(() => void) | null>(null);
   return <Dialog title="登記本次實際付款" width={560} manageFocus onClose={onClose} closeRequestRef={closeRef} closeDisabled={save.isPending} formProps={{ onSubmit: (event) => { event.preventDefault(); save.mutate({ path: `/employments/${encodeURIComponent(employmentId)}/offboarding/payment`, method: "POST", values: { runId, paidOn, paymentReference: reference, revision: departure.revision } }, { onSuccess: () => { onSaved(); (closeRef.current ?? onClose)(); } }); } }} actions={<Button type="submit" icon="check" tone="success" loading={save.isPending}>確認已付款</Button>}>
     <Alert tone="info">本次核定實付 {money(amountMinor)}。這裡只登記財務已完成的付款，不會自動轉帳；登記後原薪資不可撤回或刪除。{departure.deferredBonusNote ? "尚有待補發項目，不會標示全部付清。" : ""}</Alert>
-    <TextField label="實際付款日" type="date" required min={departure.lastDay} max={today()} value={paidOn} onChange={(event) => setPaidOn(event.target.value)} />
-    <TextField label="付款憑證／銀行交易編號" required value={reference} maxLength={200} onChange={(event) => setReference(event.target.value)} />
+    <fieldset disabled={save.isPending} className="m-0 grid min-w-0 gap-4 border-0 p-0"><TextField label="實際付款日" type="date" required min={departure.lastDay} max={today()} value={paidOn} onChange={(event) => setPaidOn(event.target.value)} />
+    <TextField label="付款憑證／銀行交易編號" required value={reference} maxLength={200} onChange={(event) => setReference(event.target.value)} /></fieldset>
     {save.error ? <Alert tone="danger">{save.error.message}</Alert> : null}
   </Dialog>;
 }
@@ -124,6 +143,7 @@ export function OffboardingPanel({ profile, employment, open, onClose, onOpen, o
   const approve = useHrWrite();
   const remove = useHrWrite();
   const [insuranceOpen, setInsuranceOpen] = useState(false);
+  const [clockOpen, setClockOpen] = useState(false);
   const [adjustmentOpen, setAdjustmentOpen] = useState(false);
   const [paymentOpen, setPaymentOpen] = useState(false);
   const [confirmApprove, setConfirmApprove] = useState(false);
@@ -147,7 +167,7 @@ export function OffboardingPanel({ profile, employment, open, onClose, onOpen, o
         </dl>
         <p className="m-0 text-[13px] text-muted">離職說明：{departure.note}</p>
         {departure.deferredBonusNote ? <Alert tone="warning">尚有待補發：{departure.deferredBonusNote}。預計 {departure.deferredBonusDueOn} 核算；本次付款不代表全部付清，第一版保留追蹤紀錄，補發須另外辦理。</Alert> : null}
-        <div><h3 className="m-0">結算待辦</h3><OffboardingChecks checks={data.checks} /></div>
+        <div><h3 className="m-0">結算待辦</h3><OffboardingChecks checks={data.checks} onCorrectClock={!run?.closed && !departure.paidOn ? () => setClockOpen(true) : undefined} /></div>
         <div className="flex flex-wrap gap-2">
           {!run?.closed && !departure.paidOn ? <><Button variant="secondary" icon="edit" onClick={onOpen} disabled={pending}>覆核結算金額</Button><Button variant="secondary" onClick={() => setInsuranceOpen(true)} disabled={pending}>處理勞健保</Button><Button variant="secondary" onClick={() => setAdjustmentOpen(true)} disabled={pending}>登記補休折現／稅款等加扣項</Button></> : null}
           <Button variant="secondary" onClick={() => void detail.refetch()} disabled={pending}>重新檢查待辦</Button>
@@ -166,6 +186,7 @@ export function OffboardingPanel({ profile, employment, open, onClose, onOpen, o
     {open && data ? <OffboardingPlanDialog profile={profile} employment={employment} detail={data} onClose={onClose} onSaved={refresh} /> : null}
     {insuranceOpen ? <InsuranceEditor employment={employment} existing={Boolean(profile.insurance?.length)} insuranceVersions={profile.insurance ?? []} withdrawOn={departure?.lastDay} onClose={() => { setInsuranceOpen(false); refresh(); }} /> : null}
     {adjustmentOpen && departure ? <PayrollAdjustmentDialog employees={[{ ...profile.employee, employmentId: employment.id }]} employeesPending={false} employeesError={null} initialEmploymentId={employment.id} initialPeriodKey={departure.lastDay.slice(0, 7)} onClose={() => setAdjustmentOpen(false)} onSuccess={refresh} /> : null}
+    {clockOpen && departure ? <HistoricalClockDialog employment={employment} departure={departure} onClose={() => setClockOpen(false)} onSaved={refresh} /> : null}
     {paymentOpen && departure && run ? <PaymentDialog employmentId={employment.id} departure={departure} runId={run.runId} amountMinor={run.netMinor} onClose={() => setPaymentOpen(false)} onSaved={refresh} /> : null}
     {confirmApprove && run ? <ConfirmDialog title="確認最後薪資結算？" confirmLabel="確認本筆結算" pending={approve.isPending} closeRequestRef={closeApproveRef} onCancel={() => setConfirmApprove(false)} onConfirm={() => approve.mutate({ path: "/payroll/records/approve", method: "POST", values: { records: [{ runId: run.runId, personKind: "employee", personId: employment.id }] } }, { onSuccess: () => { refresh(); (closeApproveRef.current ?? ((after?: () => void) => { setConfirmApprove(false); after?.(); }))(); } })}><p>本次實付 <strong>{money(run.netMinor)}</strong>。確認後結清本次特休、鎖定這位員工當月結果，月底批次不會重複發放。這不代表銀行已完成付款。</p>{departure?.deferredBonusNote ? <Alert tone="warning">尚有待補發項目，本次不代表全部結清。</Alert> : null}{approve.error ? <Alert tone="danger">{approve.error.message}</Alert> : null}</ConfirmDialog> : null}
   </Panel>;

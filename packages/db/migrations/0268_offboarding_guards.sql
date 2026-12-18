@@ -1,7 +1,8 @@
 -- 付款與撤回可能由不同請求同時進入；以資料庫守衛保護已付款的原始薪資。
 CREATE TRIGGER hr_offboarding_paid_run_guard
 BEFORE UPDATE OF status ON hr_payroll_runs
-WHEN NEW.status <> OLD.status AND EXISTS (SELECT 1 FROM hr_offboardings WHERE paid_run_id=OLD.id)
+WHEN NEW.status <> OLD.status AND NOT (OLD.status='ready' AND NEW.status='closed')
+  AND EXISTS (SELECT 1 FROM hr_offboardings WHERE paid_run_id=OLD.id)
 BEGIN
   SELECT RAISE(ABORT, 'offboarding_data_invalid');
 END;

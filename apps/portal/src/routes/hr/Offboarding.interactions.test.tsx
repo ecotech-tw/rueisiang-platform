@@ -135,7 +135,20 @@ describe("離職作業互動", () => {
     expect(button("登記實際付款")).toBeUndefined();
   });
 
-  it("讀取錯誤提供重試，舊流程封存者不偽裝為已辦妥離職", async () => {
+  it("離職後漏卡提供可操作的 HR 歷史補登，不必恢復帳號", async () => {
+    departure();
+    detail.checks = [{ key: "missing_punch", label: "當月只有單次打卡的日期", count: 1, blocking: true, href: "/hr/attendance-records" }];
+    await mountPanel();
+    await act(async () => button("HR 補登歷史打卡").click());
+    expect(document.body.textContent).toContain("不需要恢復帳號");
+    await setInput("補登日期", "2026-04-14");
+    await setInput("補登時間（台北時間）", "18:00");
+    await setInput("代登核定原因", "核對門禁後補登");
+    await submit();
+    expect(writes[0]).toMatchObject({ url: "/api/hr/employments/employment/offboarding/clock-correction", values: { correctionDate: "2026-04-14", requestedTime: "18:00", requestedEventKind: "clock_out", reason: "核對門禁後補登" } });
+  });
+
+  it("舊流程封存者不偽裝為已辦妥離職", async () => {
     await mountPanel({ employment: { ...profile.employments[0]!, archivedAt: "2026-04-16 00:00:00" } });
     expect(document.body.textContent).toContain("尚無正式離職結算資料");
     expect(document.body.textContent).toContain("帳號狀態仍須另外確認");

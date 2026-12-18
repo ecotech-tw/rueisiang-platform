@@ -476,6 +476,7 @@ export async function listHrAnnualLeaveSettlementCandidates(db: Database, option
     .where(and(
       eq(hrAnnualLeaveEntitlements.status, "open"),
       isNull(hrAnnualLeaveEntitlements.settledAt),
+      sql`NOT EXISTS (SELECT 1 FROM hr_offboardings d WHERE d.employment_id=${hrEmployments.id} AND ${hrAnnualLeaveEntitlements.periodStart} > d.last_day)`,
       or(
         options.periodStart === undefined
           ? lte(hrAnnualLeaveEntitlements.periodEnd, options.asOfDate)

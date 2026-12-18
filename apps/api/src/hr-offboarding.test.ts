@@ -229,6 +229,65 @@ describe("即時離職與最後薪資", () => {
     expect(run.employees[0]!.lines.find((line) => line.lineKey === "base_salary")?.amountMinor).toBe(1_800_000);
   });
 
+  it("離職後才發現單次漏卡，可由 HR 代登核定並完成結算，不能補登任職外日期", async () => {
+    d1.sqlite.prepare("INSERT INTO hr_clock_events (id, employee_user_id, employment_id, idempotency_key, event_kind, occurred_at) VALUES ('clock-in', 'employee', ?, 'clock-in', 'clock_in', '2026-04-14 01:00:00')").run(employmentId);
+    await offboard();
+    expect((await request(`${offboardPath()}/calculate`, "POST", { payDate: "2026-04-15" })).status).toBe(409);
+    const correction = { correctionDate: "2026-04-14", requestedTime: "18:00", requestedEventKind: "clock_out", reason: "核對門禁紀錄後代登" };
+    const saved = await request(`${offboardPath()}/clock-correction`, "POST", correction);
+    expect(saved.status, await saved.clone().text()).toBe(201);
+    expect((await request(`${offboardPath()}/clock-correction`, "POST", correction)).status).toBe(409);
+    expect((await request(`${offboardPath()}/clock-correction`, "POST", { ...correction, correctionDate: "2026-04-16" })).status).toBe(409);
+    expect((await request(`${offboardPath()}/clock-correction`, "POST", { ...correction, correctionDate: "2025-12-31" })).status).toBe(409);
+    expect((await request(`${offboardPath()}/clock-correction`, "POST", correction, "viewer")).status).toBe(403);
+    expect(d1.sqlite.prepare("SELECT source_kind, recorded_by, manual_reason FROM hr_clock_events WHERE id<>'clock-in'").get()).toEqual({ source_kind: "manual", recorded_by: "admin", manual_reason: correction.reason });
+    const run = await calculate();
+    await approve(run.runId);
+    expect((await request(`${offboardPath()}/clock-correction`, "POST", { ...correction, requestedTime: "19:00" })).status).toBe(409);
+    expect(d1.sqlite.prepare("SELECT status FROM users WHERE id='employee'").get()).toEqual({ status: "disabled" });
+  });
+
+  it("追溯離職不折現先前回填的未來特休，保留原台帳不刪除", async () => {
+    await ensureHrAnnualLeaveEntitlements(db(), { asOfDate: "2028-01-01", employeeUserId: "employee" });
+    const before = d1.sqlite.prepare("SELECT count(*) AS n FROM hr_annual_leave_entitlements WHERE employment_id=?").get(employmentId) as { n: number };
+    expect(before.n).toBeGreaterThan(0);
+    await offboard();
+    const run = await calculate();
+    expect(run.employees[0]!.lines.some((line) => line.lineKey === "annual_leave_settlement")).toBe(false);
+    await approve(run.runId);
+    expect(d1.sqlite.prepare("SELECT count(*) AS n FROM hr_annual_leave_entitlements WHERE employment_id=?").get(employmentId)).toEqual(before);
+    expect(d1.sqlite.prepare("SELECT count(*) AS n FROM hr_annual_leave_ledger WHERE entry_kind='settlement'").get()).toEqual({ n: 0 });
+  });
+
+  it("多人批次逐筆核定後可先支付離職者，其他人後續仍能正常確定發放", async () => {
+    await offboard();
+    const assigned = await request("/hr/employees", "POST", { userId: "viewer", legalName: "另一同仁", employeeNumber: "E002", position: "職員", serviceStartOn: "2026-01-01" });
+    const otherId = (await assigned.json() as { employmentId: string }).employmentId;
+    await db().insert(hrCompensationVersions).values({ id: "other-salary", employmentId: otherId, versionNumber: 1, validFrom: "2026-01-01", payBasis: "monthly", baseAmountMinor: 3_000_000, createdBy: "admin" });
+    const run = await calculateHrPayroll(db(), { periodKey: "2026-04", workerIds: [] }, { id: "admin", email: "admin@example.test" });
+    expect(run.employees).toHaveLength(2);
+    await approve(run.runId);
+    expect(d1.sqlite.prepare("SELECT status FROM hr_payroll_runs WHERE id=?").get(run.runId)).toEqual({ status: "ready" });
+    const payment = await request(`${offboardPath()}/payment`, "POST", { runId: run.runId, paidOn: "2026-04-15", paymentReference: "PARTIAL-BANK-001", revision: 1 });
+    expect(payment.status, await payment.clone().text()).toBe(200);
+    const approved = await request("/hr/payroll/records/approve", "POST", { records: [{ runId: run.runId, personKind: "employee", personId: otherId }] });
+    expect(approved.status, await approved.clone().text()).toBe(200);
+    expect(d1.sqlite.prepare("SELECT status FROM hr_payroll_runs WHERE id=?").get(run.runId)).toEqual({ status: "closed" });
+    expect((await request(`/hr/payroll/runs/${run.runId}/withdraw`, "POST", { reason: "已付款不可整批撤回" })).status).toBe(409);
+  });
+
+  it.each([
+    [{ periodKey: "2026-04", employeeUserIds: ["employee"] }, 409],
+    [{ periodKey: "2026-04", employeeUserIds: null }, 409],
+    [{ periodKey: "2026-04", employeeUserIds: ["viewer"] }, 201],
+    [{ periodKey: "2026-04", employeeUserIds: [] }, 201],
+    [{ periodKey: "2026-03", employeeUserIds: null }, 201],
+  ])("只阻擋涵蓋離職者離職月份之後的進行中工作 %j", async (jobInput, status) => {
+    d1.sqlite.prepare("INSERT INTO hr_payroll_jobs (id, request_id, calculation_input_json, actor_id) VALUES ('job', 'job-request', ?, 'admin')").run(JSON.stringify(jobInput));
+    const response = await request(offboardPath(), "POST", input());
+    expect(response.status, await response.clone().text()).toBe(status);
+  });
+
   it("Google 登入完成與停權競爭時，舊登入結果不會把已停用帳號重新啟用", async () => {
     await offboard();
     await recordLogin(db(), "employee", { googleSubject: "old-login", name: "同仁", pictureUrl: "" });
