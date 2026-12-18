@@ -258,7 +258,11 @@ export async function reviewHrFormRequest(db: Database, id: string, reviewerUser
   if (current.status === "cancelled") throw new HrError(409, "這份申請單已由申請人取消。");
   if (current.status !== "pending") throw new HrError(409, "這份申請單已經完成審核。");
   // 這條檢查上線前送出的申請可能帶著未來時間；核准會把它變成正式打卡事件，所以在這裡擋，駁回不受影響。
-  if (decision === "approved") validateRequestedAt(current.correctionDate, current.requestedAt);
+  if (decision === "approved") {
+    validateRequestedAt(current.correctionDate, current.requestedAt);
+    const [departure] = await db.all<{ lastDay: string }>(sql`SELECT last_day AS lastDay FROM hr_offboardings WHERE employment_id=${current.employmentId}`);
+    if (departure && current.correctionDate > departure.lastDay) throw new HrError(409, "補打卡日期晚於契約最後一天，不能核准。 ");
+  }
   // 封存只阻止新的申請，不阻止核准既有的補打卡歷史；事件仍指向原 employmentId。
   const reviewWhere = sql`id=${id} AND status='pending' ${allowAny ? sql`` : sql`AND approver_user_id=${reviewerUserId}`}`;
   if (decision === "approved") {

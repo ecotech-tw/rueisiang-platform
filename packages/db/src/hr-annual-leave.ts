@@ -5,6 +5,7 @@ import { HrError, hrEmployeeName, hrEmployeeNumberOrder, writeHrMutation, type H
 import { hrEmploymentServicePeriods, hrEmployments } from "./schema/hr-people.js";
 import { hrAnnualLeaveBrackets, hrAnnualLeaveEntitlements, hrAnnualLeaveLedger, hrAnnualLeavePolicyVersions, hrCompensationVersions, hrLeaveTypes } from "./schema/hr-payroll.js";
 import { users } from "./schema/auth.js";
+import { offboardingNextDay } from "./hr-offboarding.js";
 
 export const ANNUAL_LEAVE_HALF_HOUR_MINUTES = 30;
 export const ANNUAL_LEAVE_POLICY_KEY = "annual_leave";
@@ -177,6 +178,7 @@ export async function ensureHrAnnualLeaveEntitlements(db: Database, options: HrA
     id: hrEmployments.id,
     serviceStartOn,
     monthlyStartOn,
+    lastDay: sql<string | null>`(SELECT last_day FROM hr_offboardings WHERE employment_id=${hrEmployments.id})`,
     archivedAt: hrEmployments.archivedAt,
   }).from(hrEmployments)
     .leftJoin(hrEmploymentServicePeriods, eq(hrEmploymentServicePeriods.employmentId, hrEmployments.id))
@@ -191,7 +193,7 @@ export async function ensureHrAnnualLeaveEntitlements(db: Database, options: HrA
     const annualLeaveStartOn = employment.monthlyStartOn > employment.serviceStartOn ? employment.monthlyStartOn : employment.serviceStartOn;
     let serviceMonths = 6;
     let periodStart = addCalendarMonths(annualLeaveStartOn, serviceMonths);
-    const employmentEnd = employment.archivedAt?.slice(0, 10) ?? null;
+    const employmentEnd = employment.lastDay ? offboardingNextDay(employment.lastDay) : employment.archivedAt?.slice(0, 10) ?? null;
     while (isBeforeOrEqual(periodStart, asOfDate) && (!employmentEnd || periodStart < employmentEnd)) {
       const nextMonths = nextServiceMonths(serviceMonths);
       const periodEnd = addCalendarMonths(annualLeaveStartOn, nextMonths);
@@ -464,6 +466,8 @@ export async function listHrAnnualLeaveSettlementCandidates(db: Database, option
     periodStart: hrAnnualLeaveEntitlements.periodStart,
     periodEnd: hrAnnualLeaveEntitlements.periodEnd,
     archivedAt: hrEmployments.archivedAt,
+    lastDay: sql<string | null>`(SELECT last_day FROM hr_offboardings WHERE employment_id=${hrEmployments.id})`,
+    annualLeaveMonthlyWageMinor: sql<number | null>`(SELECT annual_leave_monthly_wage_minor FROM hr_offboardings WHERE employment_id=${hrEmployments.id})`,
     dailyMinutes: hrAnnualLeavePolicyVersions.dailyMinutes,
   }).from(hrAnnualLeaveEntitlements)
     .innerJoin(hrEmployments, eq(hrEmployments.id, hrAnnualLeaveEntitlements.employmentId))
@@ -477,8 +481,8 @@ export async function listHrAnnualLeaveSettlementCandidates(db: Database, option
           ? lte(hrAnnualLeaveEntitlements.periodEnd, options.asOfDate)
           : and(gte(hrAnnualLeaveEntitlements.periodEnd, options.periodStart), lte(hrAnnualLeaveEntitlements.periodEnd, options.asOfDate)),
         options.periodStart === undefined
-          ? sql`${hrEmployments.archivedAt} IS NOT NULL AND substr(${hrEmployments.archivedAt}, 1, 10) <= ${options.asOfDate}`
-          : sql`${hrEmployments.archivedAt} IS NOT NULL AND substr(${hrEmployments.archivedAt}, 1, 10) >= ${options.periodStart} AND substr(${hrEmployments.archivedAt}, 1, 10) <= ${options.asOfDate}`,
+          ? sql`coalesce((SELECT date(last_day, '+1 day') FROM hr_offboardings WHERE employment_id=${hrEmployments.id}), substr(${hrEmployments.archivedAt}, 1, 10)) <= ${options.asOfDate}`
+          : sql`coalesce((SELECT date(last_day, '+1 day') FROM hr_offboardings WHERE employment_id=${hrEmployments.id}), substr(${hrEmployments.archivedAt}, 1, 10)) >= ${options.periodStart} AND coalesce((SELECT date(last_day, '+1 day') FROM hr_offboardings WHERE employment_id=${hrEmployments.id}), substr(${hrEmployments.archivedAt}, 1, 10)) <= ${options.asOfDate}`,
       ),
       options.employmentIds ? inJsonArray(hrAnnualLeaveEntitlements.employmentId, options.employmentIds) : undefined,
     ))
@@ -505,12 +509,14 @@ export async function listHrAnnualLeaveSettlementCandidates(db: Database, option
   return Promise.all(eligibleRows.map(async (row): Promise<HrAnnualLeaveSettlementCandidate> => {
     const unusedHalfHours = balanceById.get(row.entitlementId) ?? 0;
     if (unusedHalfHours < 0) throw new HrError(409, `${row.employeeName} 的特休台帳餘額低於 0，無法進行未休折現。`);
-    const archiveDate = row.archivedAt?.slice(0, 10) ?? null;
-    const settlementReason: "period_end" | "termination" = archiveDate !== null && archiveDate < row.periodEnd && archiveDate <= options.asOfDate ? "termination" : "period_end";
-    const settlementDate = settlementReason === "period_end" ? previousDate(options.asOfDate) : previousDate(archiveDate!);
+    const archiveDate = row.lastDay ? offboardingNextDay(row.lastDay) : row.archivedAt?.slice(0, 10) ?? null;
+    const settlementReason: "period_end" | "termination" = archiveDate !== null && archiveDate <= row.periodEnd && archiveDate <= options.asOfDate ? "termination" : "period_end";
+    const settlementDate = settlementReason === "period_end" ? previousDate(row.periodEnd) : previousDate(archiveDate!);
     const compensation = unusedHalfHours > 0 ? await monthlyCompensationAt(db, row.employmentId, settlementDate) : undefined;
     if (unusedHalfHours > 0 && !compensation) throw new HrError(409, `${row.employeeName} 的特休未休折現找不到 ${settlementDate} 適用的月薪版本，請先補齊薪資設定。`);
-    const amountMinor = compensation ? Math.round(compensation.baseAmountMinor * unusedHalfHours / row.dailyMinutes) : 0;
+    const baseAmountMinor = settlementReason === "termination" && row.annualLeaveMonthlyWageMinor !== null ? row.annualLeaveMonthlyWageMinor : compensation?.baseAmountMinor ?? null;
+    if (unusedHalfHours > 0 && (baseAmountMinor === null || baseAmountMinor <= 0)) throw new HrError(409, `${row.employeeName} 的未休特休有餘額，請先覆核有效的正常工時工資基準，不可直接以 0 元結清。`);
+    const amountMinor = baseAmountMinor !== null ? Math.round(baseAmountMinor * unusedHalfHours / row.dailyMinutes) : 0;
     return {
       entitlementId: row.entitlementId,
       employmentId: row.employmentId,
@@ -521,7 +527,7 @@ export async function listHrAnnualLeaveSettlementCandidates(db: Database, option
       settlementReason,
       unusedHalfHours,
       dailyMinutes: row.dailyMinutes,
-      baseAmountMinor: compensation?.baseAmountMinor ?? null,
+      baseAmountMinor,
       compensationVersionId: compensation?.id ?? null,
       amountMinor,
       sourceKey: settlementCountById.get(row.entitlementId)

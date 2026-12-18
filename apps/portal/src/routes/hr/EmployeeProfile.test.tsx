@@ -19,7 +19,7 @@ const profile: Profile = {
 
 describe("員工內頁資料區", () => {
   it("基本、公司與聯絡分區呈現，三個編輯入口都在內頁", () => {
-    const markup = renderToStaticMarkup(<EmployeeProfile profile={profile} canRead canWrite onSaved={() => {}} />);
+    const markup = renderToStaticMarkup(<EmployeeProfile profile={profile} canRead canWrite onSaved={() => {}} onOffboard={() => {}} />);
     for (const title of ["基本資料", "公司／任職資料", "聯絡資料"]) expect(markup).toContain(title);
     for (const field of HR_PROFILE_FIELDS) expect(markup).toContain(field.label);
     expect(markup).toContain("Test Employee");
@@ -27,7 +27,7 @@ describe("員工內頁資料區", () => {
     expect(markup).toContain("&lt;script&gt;test&lt;/script&gt;");
     expect(markup).not.toContain("<script>");
     expect(markup.match(/>編輯<\/button>/g)).toHaveLength(3);
-    expect(markup).toContain("設為未在職");
+    expect(markup).toContain("辦理離職");
     expect(markup.indexOf('id="employee-basic"')).toBeLessThan(markup.indexOf('id="employee-contact"'));
     expect(markup.indexOf('id="employee-contact"')).toBeLessThan(markup.indexOf('id="employee-rfid"'));
     expect(markup.indexOf('id="employee-rfid"')).toBeLessThan(markup.indexOf('id="employee-company"'));
@@ -40,7 +40,7 @@ describe("員工內頁資料區", () => {
   it("無寫入權限只顯示資料，不顯示編輯與封存入口", () => {
     const markup = renderToStaticMarkup(<EmployeeProfile profile={profile} canRead canWrite={false} onSaved={() => {}} />);
     expect(markup).not.toContain(">編輯</button>");
-    expect(markup).not.toContain("設為未在職");
+    expect(markup).not.toContain("辦理離職");
     expect(markup).not.toContain("恢復在職");
     expect(markup).not.toContain("上傳大頭貼</button>");
   });

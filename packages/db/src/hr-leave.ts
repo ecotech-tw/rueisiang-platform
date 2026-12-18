@@ -327,10 +327,14 @@ function normalizeInterval(startsAt: string, endsAt: string): NormalizedLeaveInt
   return { startsAt, endsAt, startsOn, endsOn: nextTaipeiDate(lastDate), durationMinutes: elapsedMinutes };
 }
 
-async function ensureEmploymentForPeriod(db: Database, employeeUserId: string, _startsOn: string, _endsOn: string) {
+async function ensureEmploymentForPeriod(db: Database, employeeUserId: string, startsOn: string, endsOn: string, expectedEmploymentId?: string) {
   const [employment] = await db.select({ id: hrEmployments.id }).from(hrEmployments).where(and(
     eq(hrEmployments.employeeUserId, employeeUserId),
-    sql`${hrEmployments.archivedAt} IS NULL`,
+    expectedEmploymentId ? eq(hrEmployments.id, expectedEmploymentId) : undefined,
+    sql`(${hrEmployments.archivedAt} IS NULL OR (${expectedEmploymentId ?? null} IS NOT NULL AND EXISTS (
+      SELECT 1 FROM hr_offboardings d JOIN hr_employment_service_periods s ON s.employment_id=d.employment_id
+      WHERE d.employment_id=${hrEmployments.id} AND ${startsOn} >= s.service_start_on AND ${endsOn} <= date(d.last_day, '+1 day')
+    )))`,
   )).orderBy(desc(hrEmployments.updatedAt), desc(hrEmployments.id)).limit(1);
   if (!employment) throw new HrError(400, "請假日期不在有效任職期間內。 ");
   return employment.id;
@@ -918,7 +922,7 @@ export async function reviewHrLeaveRequest(db: Database, id: string, decision: "
   if (options.expectedRevision !== undefined && current.revision !== options.expectedRevision) throw new HrError(409, LEAVE_CHANGED_MESSAGE);
   if (decision === "approved") {
     if (!current.employeeUserId) throw new HrError(409, "支援人員不能使用正式員工請假流程。 ");
-    await ensureEmploymentForPeriod(db, current.employeeUserId, current.startsOn, current.endsOn);
+    await ensureEmploymentForPeriod(db, current.employeeUserId, current.startsOn, current.endsOn, current.employmentId);
   }
   const annualAllocation = decision === "approved" && current.leaveKind === "annual"
     ? await allocateHrAnnualLeave(db, {

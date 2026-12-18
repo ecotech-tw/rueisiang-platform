@@ -10,6 +10,7 @@ import { Alert, Button, DataTable, Dialog, FilterSelect, FilterToolbar, Page, Pa
 import { useHrQuery, useHrWrite, type AttendanceAssignment, type Candidate, type CompensationVersion, type Employee, type Employment, type InsuranceVersion, type LeaveRequest, type NamedOption, type Profile } from "./api.js";
 import { EmployeeProfile, ProfileGrid } from "./EmployeeProfile.js";
 import { EmployeeSectionNav } from "./EmployeeSectionNav.js";
+import { OffboardingPanel } from "./Offboarding.js";
 import { HrPageSkeleton } from "./HrSkeleton.js";
 
 interface FieldDefinition { key: string; label: string; type?: "date" | "email"; options?: NamedOption[]; maxLength?: number }
@@ -128,7 +129,9 @@ export function HrProfileDetails({ profile, includeBasic = true }: { profile: Pr
 export function HrEmployeeDetail() {
   const { id = "" } = useParams();
   const navigate = useNavigate();
-  const { permissions } = useSession();
+  const { permissions, user } = useSession();
+  const [offboardingOpen, setOffboardingOpen] = useState(false);
+  const canOffboard = Boolean(user?.isHrAdministrator && permissions.has("hr:payroll:read") && permissions.has("hr:payroll:calculate") && permissions.has("admin:user:write") && permissions.has("hr:employee:write"));
   const canRead = permissions.has("hr:employee:read");
   const canWrite = permissions.has("hr:employee:write");
   const detail = useHrQuery<Profile>(`/employees/${encodeURIComponent(id)}`, canRead && Boolean(id), { keepPreviousData: false });
@@ -142,7 +145,8 @@ export function HrEmployeeDetail() {
   return <Page className="[&_[data-panel][id]]:[scroll-margin-block-start:88px]">
     <PageHeader title={`${profile.employee.employeeNumber} · ${profile.employee.legalName}`} description={formalEmployee ? "集中維護大頭貼、基本、聯絡與公司資料，查看敘薪、保險與出勤紀錄。" : "支援人員的人員與敘薪紀錄；異動由支援人員管理維護。"} actions={<Button variant="secondary" onClick={() => navigate("/hr/employees")}>返回列表</Button>} />
     <EmployeeSectionNav key={id} profile={profile} canReadEmployee={canRead} />
-    {formalEmployee ? <EmployeeProfile key={profile.employee.userId} profile={profile} canRead={canRead} canWrite={canWrite} onSaved={() => void detail.refetch()} /> : <BasicSection profile={profile} />}
+    {formalEmployee ? <EmployeeProfile key={profile.employee.userId} profile={profile} canRead={canRead} canWrite={canWrite} onSaved={() => void detail.refetch()} onOffboard={canOffboard ? () => setOffboardingOpen(true) : undefined} /> : <BasicSection profile={profile} />}
+    {formalEmployee && canOffboard && profile.employments[0] ? <OffboardingPanel key={id} profile={profile} employment={profile.employments.find((entry) => !entry.archivedAt) ?? profile.employments[0]} open={offboardingOpen} onOpen={() => setOffboardingOpen(true)} onClose={() => setOffboardingOpen(false)} onSaved={() => void detail.refetch()} /> : null}
     <HrProfileDetails profile={profile} includeBasic={false} />
   </Page>;
 }
