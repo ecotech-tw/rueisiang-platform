@@ -2279,11 +2279,11 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
         amountMinor: settlement.amountMinor,
       }));
     const annualLeaveSettlementMinor = annualLeaveSettlementParts.reduce((sum, part) => sum + part.amountMinor, 0);
-    if (annualLeaveSettlementParts.length > 0) lines.push({ lineKey: "annual_leave_settlement", direction: "earning", amountMinor: annualLeaveSettlementMinor, explanation: {
+    if (employeeAnnualLeaveSettlements.length > 0) lines.push({ lineKey: "annual_leave_settlement", direction: "earning", amountMinor: annualLeaveSettlementMinor, explanation: {
       rule: "未休特休折現：各期月工資 ÷ 30；離職當期採 HR 覆核的正常工時工資",
       basis: "current_monthly_salary_div_30",
       monthlyDivisorDays: 30,
-      settlementItems: employeeAnnualLeaveSettlements.filter((settlement) => settlement.unusedHalfHours > 0).map((settlement) => ({
+      settlementItems: employeeAnnualLeaveSettlements.map((settlement) => ({
         entitlementId: settlement.entitlementId, periodStart: settlement.periodStart, periodEnd: settlement.periodEnd,
         settlementDate: settlement.settlementDate, settlementReason: settlement.settlementReason,
         unusedHalfHours: settlement.unusedHalfHours, dailyMinutes: settlement.dailyMinutes,
@@ -2291,7 +2291,7 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
         amountMinor: settlement.amountMinor, sourceKey: settlement.sourceKey,
       })),
       calculationParts: annualLeaveSettlementParts,
-      formulaDetail: payrollFormulaTotal(annualLeaveSettlementParts, annualLeaveSettlementMinor),
+      formulaDetail: annualLeaveSettlementParts.length ? payrollFormulaTotal(annualLeaveSettlementParts, annualLeaveSettlementMinor) : "各期特休餘額為 0，結清期別但不產生折現工資。",
     } });
     if (specialAdjustmentMinor !== 0) lines.push({ lineKey: "special_workday", direction: specialAdjustmentMinor > 0 ? "earning" : "deduction", amountMinor: Math.abs(specialAdjustmentMinor), explanation: {
       rule: "特殊上班日差額：特殊日應發薪資 − 原本薪資", ruleNames: specialRuleNames, assignmentIds: specialAssignments.map((item) => item.id),
@@ -3907,7 +3907,28 @@ export async function closeHrPayrollRun(db: Database, runId: string, actor: HrAc
   return getPayrollRunResult(db, runId);
 }
 
-async function payrollRunAnnualLeaveSettlementSourceKeys(db: Database, runId: string) {
+function annualLeaveReversalMetadata(rows: readonly { explanationJson: string }[]) {
+  const sourceKeys = new Set<string>();
+  const zeroEntitlementIds = new Set<string>();
+  for (const row of rows) {
+    try {
+      const explanation = JSON.parse(row.explanationJson) as { settlementItems?: unknown };
+      if (!Array.isArray(explanation.settlementItems)) continue;
+      for (const item of explanation.settlementItems) {
+        if (!item || typeof item !== "object") continue;
+        const entry = item as { sourceKey?: unknown; entitlementId?: unknown; unusedHalfHours?: unknown };
+        if (entry.unusedHalfHours === 0) {
+          if (typeof entry.entitlementId === "string") zeroEntitlementIds.add(entry.entitlementId);
+        } else if (typeof entry.sourceKey === "string" && entry.sourceKey.trim()) sourceKeys.add(entry.sourceKey);
+      }
+    } catch {
+      // 舊薪資明細沒有結構化折現說明時仍可撤回，append-only 台帳保持原樣。
+    }
+  }
+  return { sourceKeys: [...sourceKeys], zeroEntitlementIds: [...zeroEntitlementIds] };
+}
+
+async function payrollRunAnnualLeaveSettlementMetadata(db: Database, runId: string) {
   const rows = await db.select({ explanationJson: hrPayslipLines.explanationJson }).from(hrPayslipLines)
     .innerJoin(hrPayslips, eq(hrPayslips.id, hrPayslipLines.payslipId))
     .innerJoin(hrPayrollClosedEmployees, and(
@@ -3915,44 +3936,15 @@ async function payrollRunAnnualLeaveSettlementSourceKeys(db: Database, runId: st
       eq(hrPayrollClosedEmployees.employmentId, hrPayslips.employmentId),
     ))
     .where(and(eq(hrPayslips.payrollRunId, runId), eq(hrPayslipLines.lineKey, "annual_leave_settlement")));
-  const sourceKeys = new Set<string>();
-  for (const row of rows) {
-    try {
-      const explanation = JSON.parse(row.explanationJson) as { settlementItems?: unknown };
-      if (!Array.isArray(explanation.settlementItems)) continue;
-      for (const item of explanation.settlementItems) {
-        if (!item || typeof item !== "object") continue;
-        const sourceKey = (item as { sourceKey?: unknown }).sourceKey;
-        if (typeof sourceKey === "string" && sourceKey.trim()) sourceKeys.add(sourceKey);
-      }
-    } catch {
-      // 歷史資料若沒有可解析的折現說明，不應阻擋整批薪資撤回；原台帳仍維持 append-only。
-    }
-  }
-  return [...sourceKeys];
+  return annualLeaveReversalMetadata(rows);
 }
 
-/**
- * 撤回已確定發放的批次：保留薪資單與撤回原因供稽核，將批次退回 ready、清除結帳 claim，
- * 並把期間重新開放，讓這筆結果可以重新覆核或重新試算。
- */
-async function payrollRecordAnnualLeaveSettlementSourceKeys(db: Database, reference: HrPayrollRecordReference) {
-  if (reference.personKind !== "employee") return [];
+async function payrollRecordAnnualLeaveSettlementMetadata(db: Database, reference: HrPayrollRecordReference) {
+  if (reference.personKind !== "employee") return annualLeaveReversalMetadata([]);
   const rows = await db.select({ explanationJson: hrPayslipLines.explanationJson }).from(hrPayslipLines)
     .innerJoin(hrPayslips, eq(hrPayslips.id, hrPayslipLines.payslipId))
     .where(and(eq(hrPayslips.payrollRunId, reference.runId), eq(hrPayslips.employmentId, reference.personId), eq(hrPayslipLines.lineKey, "annual_leave_settlement")));
-  const sourceKeys = new Set<string>();
-  for (const row of rows) {
-    try {
-      const explanation = JSON.parse(row.explanationJson) as { settlementItems?: unknown };
-      if (Array.isArray(explanation.settlementItems)) for (const item of explanation.settlementItems) {
-        if (item && typeof item === "object" && typeof (item as { sourceKey?: unknown }).sourceKey === "string") sourceKeys.add((item as { sourceKey: string }).sourceKey);
-      }
-    } catch {
-      // 舊薪資明細沒有結構化折現說明時仍可撤回，append-only 台帳保持原樣。
-    }
-  }
-  return [...sourceKeys];
+  return annualLeaveReversalMetadata(rows);
 }
 
 export async function withdrawHrPayrollRecord(db: Database, reference: HrPayrollRecordReference, reason: string, actor: HrActor) {
@@ -3969,11 +3961,11 @@ export async function withdrawHrPayrollRecord(db: Database, reference: HrPayroll
   const claimAt = await payrollRecordIsClosed(db, reference, target.periodKey);
   if (run.status !== "closed" && !claimAt) throw new HrError(409, "只有已確定發放的個人薪資紀錄可以撤回。 ");
 
-  const settlementSourceKeys = await payrollRecordAnnualLeaveSettlementSourceKeys(db, reference);
+  const { sourceKeys: settlementSourceKeys, zeroEntitlementIds } = await payrollRecordAnnualLeaveSettlementMetadata(db, reference);
   const mutations: SQL[] = [sql`INSERT INTO hr_payroll_record_withdrawals (payroll_run_id, person_kind, person_id, reason, withdrawn_by)
     VALUES (${reference.runId}, ${reference.personKind}, ${reference.personId}, ${normalizedReason}, ${actor.id}) RETURNING person_id`];
   const allowEmptyMutationIndexes = new Set<number>();
-  for (const mutation of buildHrAnnualLeaveSettlementReversalMutations(settlementSourceKeys, reference.runId, actor)) {
+  for (const mutation of buildHrAnnualLeaveSettlementReversalMutations(settlementSourceKeys, reference.runId, actor, zeroEntitlementIds)) {
     allowEmptyMutationIndexes.add(mutations.length);
     mutations.push(mutation);
   }
@@ -4011,8 +4003,8 @@ export async function withdrawHrPayrollRun(db: Database, runId: string, reason: 
   const hasClaims = await payrollRunHasAnyClaims(db, runId);
   if (run.status !== "closed" && !(run.status === "ready" && hasClaims)) throw new HrError(409, "只有已確定發放或已有逐筆確定發放結果的批次可以撤回。 ");
 
-  const settlementSourceKeys = await payrollRunAnnualLeaveSettlementSourceKeys(db, runId);
-  const reversalMutations = buildHrAnnualLeaveSettlementReversalMutations(settlementSourceKeys, runId, actor);
+  const { sourceKeys: settlementSourceKeys, zeroEntitlementIds } = await payrollRunAnnualLeaveSettlementMetadata(db, runId);
+  const reversalMutations = buildHrAnnualLeaveSettlementReversalMutations(settlementSourceKeys, runId, actor, zeroEntitlementIds);
   const mutations: SQL[] = [sql`INSERT INTO hr_payroll_withdrawals (payroll_run_id, reason, withdrawn_by)
     VALUES (${runId}, ${normalizedReason}, ${actor.id})
     RETURNING payroll_run_id`];

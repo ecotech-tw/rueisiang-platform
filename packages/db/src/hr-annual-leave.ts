@@ -568,7 +568,7 @@ export function buildHrAnnualLeaveSettlementMutations(candidates: readonly HrAnn
  * 撤回已確定發放的批次時，特休折現不能留在台帳裡，否則重新試算會看不到同一筆未休額度。
  * 原 settlement 永遠保留，另外 append 一筆正向 settlement_reversal，再把 entitlement 開回可結算狀態。
  */
-export function buildHrAnnualLeaveSettlementReversalMutations(sourceKeys: readonly string[], payrollRunId: string, actor: HrActor): SQL[] {
+export function buildHrAnnualLeaveSettlementReversalMutations(sourceKeys: readonly string[], payrollRunId: string, actor: HrActor, zeroEntitlementIds: readonly string[] = []): SQL[] {
   const statements: SQL[] = [];
   for (const sourceKey of sourceKeys) {
     const reversalSourceKey = `annual-settlement-reversal:${payrollRunId}:${sourceKey}`;
@@ -587,6 +587,12 @@ export function buildHrAnnualLeaveSettlementReversalMutations(sourceKeys: readon
       WHERE id=(SELECT entitlement_id FROM hr_annual_leave_ledger WHERE source_key=${sourceKey})
         AND status='settled' AND settled_at IS NOT NULL
         AND EXISTS (SELECT 1 FROM hr_annual_leave_ledger WHERE source_key=${reversalSourceKey})
+      RETURNING id`);
+  }
+  for (const entitlementId of zeroEntitlementIds) {
+    statements.push(sql`UPDATE hr_annual_leave_entitlements SET status='open', settled_at=NULL
+      WHERE id=${entitlementId} AND status='settled' AND settled_at IS NOT NULL
+        AND coalesce((SELECT sum(delta_half_hours) FROM hr_annual_leave_ledger WHERE entitlement_id=${entitlementId}), 0)=0
       RETURNING id`);
   }
   return statements;

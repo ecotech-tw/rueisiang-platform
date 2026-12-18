@@ -34,6 +34,13 @@ async function approve(runId: string) {
 function overtime(status: "pending" | "approved" = "pending", settlementKind = "pay") {
   d1.sqlite.prepare("INSERT INTO hr_overtime_requests (id, employment_id, requested_start, requested_end, settlement_kind, status, rate_ppm, reason, created_by) VALUES ('overtime', ?, '2026-04-14 10:00:00', '2026-04-14 12:00:00', ?, ?, 1333333, '實際加班', 'employee')").run(employmentId, settlementKind, status);
 }
+async function prepareAnnualLeave(mode: "positive" | "mixed_zero" | "all_zero") {
+  await ensureHrAnnualLeaveEntitlements(db(), { asOfDate: "2026-04-16", employeeUserId: "employee" });
+  const rows = d1.sqlite.prepare("SELECT e.id, sum(l.delta_half_hours) AS balance FROM hr_annual_leave_entitlements e JOIN hr_annual_leave_ledger l ON l.entitlement_id=e.id WHERE e.employment_id=? GROUP BY e.id ORDER BY e.period_start").all(employmentId) as { id: string; balance: number }[];
+  const targets = mode === "positive" ? [] : mode === "mixed_zero" ? rows.slice(0, 1) : rows;
+  for (const row of targets) d1.sqlite.prepare("INSERT INTO hr_annual_leave_ledger (id, entitlement_id, entry_kind, delta_half_hours, source_key, note, created_by) VALUES (?, ?, 'manual_adjustment', ?, ?, '已使用額度覆核', 'admin')").run(`used-${row.id}`, row.id, -row.balance, `used-${row.id}`);
+}
+
 beforeEach(async () => {
   d1 = createTargetOnlyD1();
   await syncSystemRoles(db());
@@ -259,16 +266,22 @@ describe("即時離職與最後薪資", () => {
     expect(d1.sqlite.prepare("SELECT count(*) AS n FROM hr_annual_leave_ledger WHERE entry_kind='settlement'").get()).toEqual({ n: 0 });
   });
 
-  it("多人批次先支付含特休折現的離職者後，其他人仍可核定且不放過真正來源變更", async () => {
+  it.each(["positive", "mixed_zero", "all_zero"] as const)("多人批次特休 %s，先支付離職者後其他人仍可核定且不放過真正來源變更", async (mode) => {
     d1.sqlite.prepare("UPDATE hr_employment_service_periods SET service_start_on='2025-01-01' WHERE employment_id=?").run(employmentId);
     d1.sqlite.prepare("UPDATE hr_compensation_versions SET valid_from='2025-01-01' WHERE id='salary'").run();
+    await prepareAnnualLeave(mode);
     await offboard();
     const assigned = await request("/hr/employees", "POST", { userId: "viewer", legalName: "另一同仁", employeeNumber: "E002", position: "職員", serviceStartOn: "2026-01-01" });
     const otherId = (await assigned.json() as { employmentId: string }).employmentId;
     await db().insert(hrCompensationVersions).values({ id: "other-salary", employmentId: otherId, versionNumber: 1, validFrom: "2026-01-01", payBasis: "monthly", baseAmountMinor: 3_000_000, createdBy: "admin" });
     const run = await calculateHrPayroll(db(), { periodKey: "2026-04", workerIds: [] }, { id: "admin", email: "admin@example.test" });
     expect(run.employees).toHaveLength(2);
-    expect(run.employees.find((person) => person.employmentId === employmentId)?.lines.find((line) => line.lineKey === "annual_leave_settlement")?.amountMinor).toBeGreaterThan(0);
+    const annualSettlement = run.employees.find((person) => person.employmentId === employmentId)?.lines.find((line) => line.lineKey === "annual_leave_settlement");
+    expect(annualSettlement).toBeDefined();
+    if (mode === "all_zero") expect(annualSettlement!.amountMinor).toBe(0);
+    else expect(annualSettlement!.amountMinor).toBeGreaterThan(0);
+    const settlementItems = annualSettlement!.explanation.settlementItems as Array<{ unusedHalfHours: number }>;
+    expect(settlementItems.filter((item) => item.unusedHalfHours === 0)).toHaveLength(mode === "positive" ? 0 : mode === "mixed_zero" ? 1 : 2);
     await approve(run.runId);
     expect(d1.sqlite.prepare("SELECT status FROM hr_payroll_runs WHERE id=?").get(run.runId)).toEqual({ status: "ready" });
     const payment = await request(`${offboardPath()}/payment`, "POST", { runId: run.runId, paidOn: "2026-04-15", paymentReference: "PARTIAL-BANK-001", revision: 1 });
@@ -284,6 +297,20 @@ describe("即時離職與最後薪資", () => {
     expect(approved.status, await approved.clone().text()).toBe(200);
     expect(d1.sqlite.prepare("SELECT status FROM hr_payroll_runs WHERE id=?").get(run.runId)).toEqual({ status: "closed" });
     expect((await request(`/hr/payroll/runs/${run.runId}/withdraw`, "POST", { reason: "已付款不可整批撤回" })).status).toBe(409);
+  });
+
+  it.each(["run", "record"] as const)("零餘額期別經 %s 撤回後恢復開放，不建立假的零元台帳", async (kind) => {
+    d1.sqlite.prepare("UPDATE hr_employment_service_periods SET service_start_on='2025-10-01' WHERE employment_id=?").run(employmentId);
+    d1.sqlite.prepare("UPDATE hr_compensation_versions SET valid_from='2025-10-01' WHERE id='salary'").run();
+    await prepareAnnualLeave("all_zero");
+    await offboard();
+    const run = await calculate();
+    await approve(run.runId);
+    const path = kind === "run" ? `/hr/payroll/runs/${run.runId}/withdraw` : `/hr/payroll/records/${run.runId}/employee/${employmentId}/withdraw`;
+    const response = await request(path, "POST", { reason: "更正未付款試算" });
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(d1.sqlite.prepare("SELECT status FROM hr_annual_leave_entitlements WHERE employment_id=?").all(employmentId)).toEqual([{ status: "open" }]);
+    expect(d1.sqlite.prepare("SELECT count(*) AS n FROM hr_annual_leave_ledger WHERE entry_kind IN ('settlement', 'settlement_reversal')").get()).toEqual({ n: 0 });
   });
 
   it.each([

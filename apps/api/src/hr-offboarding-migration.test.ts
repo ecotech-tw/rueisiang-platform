@@ -31,6 +31,7 @@ it("離職 schema 與守衛以 D1 每支單一交易套用，不改既有人事�
   await closeHrPayrollRun(db, run.runId, actor);
   await recordHrOffboardingPayment(db, "employment", { runId: run.runId, paidOn: "2026-04-15", paymentReference: "BANK-001", revision: 1 }, actor);
   expect(() => sqlite.prepare("UPDATE hr_payroll_runs SET status='ready' WHERE id=?").run(run.runId)).toThrow("offboarding_data_invalid");
+  expect(() => sqlite.prepare("UPDATE hr_payroll_periods SET status='open' WHERE period_key='2026-04'").run()).toThrow("payroll_period_closed");
   expect(() => sqlite.prepare("DELETE FROM hr_payroll_closed_employees WHERE payroll_run_id=?").run(run.runId)).toThrow("offboarding_data_invalid");
   expect(() => sqlite.prepare("DELETE FROM hr_payslips WHERE payroll_run_id=?").run(run.runId)).toThrow("offboarding_data_invalid");
   expect(() => sqlite.prepare("INSERT INTO hr_payroll_withdrawals (payroll_run_id, reason, withdrawn_by) VALUES (?, '直接撤回', 'admin')").run(run.runId)).toThrow("offboarding_data_invalid");
