@@ -758,6 +758,43 @@ function payrollSnapshotsMatch(currentValue: string, savedValue: string) {
   }
 }
 
+/** 逐筆核定會消耗同批特休；只抵銷本批已核定 claim 的精確結清異動，其他來源仍完整比對。 */
+async function snapshotBeforeOwnAnnualSettlements(db: Database, runId: string, currentValue: string, savedValue: string): Promise<string> {
+  const rows = await db.select({ explanationJson: hrPayslipLines.explanationJson }).from(hrPayslipLines)
+    .innerJoin(hrPayslips, eq(hrPayslips.id, hrPayslipLines.payslipId))
+    .innerJoin(hrPayrollClosedEmployees, and(eq(hrPayrollClosedEmployees.payrollRunId, runId), eq(hrPayrollClosedEmployees.employmentId, hrPayslips.employmentId)))
+    .where(and(eq(hrPayslips.payrollRunId, runId), eq(hrPayslipLines.lineKey, "annual_leave_settlement")));
+  if (!rows.length) return currentValue;
+  try {
+    type AnnualSnapshot = { annualLeaveEntitlements: Array<typeof hrAnnualLeaveEntitlements.$inferSelect>; annualLeaveLedger: Array<typeof hrAnnualLeaveLedger.$inferSelect> };
+    const current = JSON.parse(currentValue) as AnnualSnapshot;
+    const saved = JSON.parse(savedValue) as AnnualSnapshot;
+    if (!Array.isArray(current.annualLeaveEntitlements) || !Array.isArray(saved.annualLeaveEntitlements) || !Array.isArray(current.annualLeaveLedger) || !Array.isArray(saved.annualLeaveLedger)) return currentValue;
+    for (const row of rows) {
+      const explanation = JSON.parse(row.explanationJson) as { settlementItems?: Array<{ entitlementId: string; sourceKey: string; unusedHalfHours: number }> };
+      if (!Array.isArray(explanation.settlementItems)) continue;
+      for (const item of explanation.settlementItems) {
+        if (!item || typeof item.entitlementId !== "string" || typeof item.sourceKey !== "string" || !Number.isSafeInteger(item.unusedHalfHours) || item.unusedHalfHours < 0) continue;
+        const original = saved.annualLeaveEntitlements.find((entitlement) => entitlement.id === item.entitlementId);
+        const settled = current.annualLeaveEntitlements.find((entitlement) => entitlement.id === item.entitlementId);
+        if (!original || original.status !== "open" || original.settledAt !== null || !settled || settled.status !== "settled" || settled.settledAt === null) continue;
+        const originalBalance = saved.annualLeaveLedger.filter((entry) => entry.entitlementId === item.entitlementId).reduce((sum, entry) => sum + entry.deltaHalfHours, 0);
+        if (originalBalance !== item.unusedHalfHours || saved.annualLeaveLedger.some((entry) => entry.sourceKey === item.sourceKey)) continue;
+        if (item.unusedHalfHours > 0) {
+          const ownSettlement = current.annualLeaveLedger.find((entry) => entry.sourceKey === item.sourceKey && entry.entitlementId === item.entitlementId && entry.entryKind === "settlement" && entry.deltaHalfHours === -item.unusedHalfHours && entry.leaveRequestId === null);
+          if (!ownSettlement) continue;
+          current.annualLeaveLedger = current.annualLeaveLedger.filter((entry) => entry.id !== ownSettlement.id);
+        }
+        settled.status = original.status;
+        settled.settledAt = original.settledAt;
+      }
+    }
+    return JSON.stringify(current);
+  } catch {
+    return currentValue;
+  }
+}
+
 // 與 hrEmployableUser 的資格一致；快照合池判定與實際分配共用，受邀員工不能只漏在其中一邊。
 function eligibleScheduleEmploymentIds(states: readonly { employmentId: string; archivedAt: string | null; userStatus: string; lastDay?: string | null }[]) {
   return new Set(states.filter((row) => row.lastDay || !row.archivedAt && (row.userStatus === "active" || row.userStatus === "invited")).map((row) => row.employmentId));
@@ -3530,7 +3567,8 @@ export async function approveHrPayrollRecords(db: Database, references: HrPayrol
     if (!runRow?.sourceSnapshotJson || runRow.sourceSnapshotJson === "{}") throw new HrError(409, "此薪資試算沒有來源快照，請重新試算後再確定發放。 ");
     await assertHrOffboardingsReady(db, employeeIds, period.periodKey);
     const currentSnapshot = await getPayrollSourceSnapshot(db, { period, employmentIds: employeeIds, workerIds });
-    if (!payrollSnapshotsMatch(currentSnapshot, runRow.sourceSnapshotJson)) throw new HrError(409, "薪資試算來源已變更，請重新試算後再確定發放。 ");
+    const comparableSnapshot = await snapshotBeforeOwnAnnualSettlements(db, runId, currentSnapshot, runRow.sourceSnapshotJson);
+    if (!payrollSnapshotsMatch(comparableSnapshot, runRow.sourceSnapshotJson)) throw new HrError(409, "薪資試算來源已變更，請重新試算後再確定發放。 ");
     const annualLeaveSettlements = await listHrAnnualLeaveSettlementCandidates(db, { asOfDate: period.end, periodStart: period.start, employmentIds: group.references.filter((reference) => reference.personKind === "employee").map((reference) => reference.personId) });
     mutations.push(...buildHrAnnualLeaveSettlementMutations(annualLeaveSettlements, actor));
     for (const reference of group.references) {

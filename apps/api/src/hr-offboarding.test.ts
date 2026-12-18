@@ -259,18 +259,28 @@ describe("即時離職與最後薪資", () => {
     expect(d1.sqlite.prepare("SELECT count(*) AS n FROM hr_annual_leave_ledger WHERE entry_kind='settlement'").get()).toEqual({ n: 0 });
   });
 
-  it("多人批次逐筆核定後可先支付離職者，其他人後續仍能正常確定發放", async () => {
+  it("多人批次先支付含特休折現的離職者後，其他人仍可核定且不放過真正來源變更", async () => {
+    d1.sqlite.prepare("UPDATE hr_employment_service_periods SET service_start_on='2025-01-01' WHERE employment_id=?").run(employmentId);
+    d1.sqlite.prepare("UPDATE hr_compensation_versions SET valid_from='2025-01-01' WHERE id='salary'").run();
     await offboard();
     const assigned = await request("/hr/employees", "POST", { userId: "viewer", legalName: "另一同仁", employeeNumber: "E002", position: "職員", serviceStartOn: "2026-01-01" });
     const otherId = (await assigned.json() as { employmentId: string }).employmentId;
     await db().insert(hrCompensationVersions).values({ id: "other-salary", employmentId: otherId, versionNumber: 1, validFrom: "2026-01-01", payBasis: "monthly", baseAmountMinor: 3_000_000, createdBy: "admin" });
     const run = await calculateHrPayroll(db(), { periodKey: "2026-04", workerIds: [] }, { id: "admin", email: "admin@example.test" });
     expect(run.employees).toHaveLength(2);
+    expect(run.employees.find((person) => person.employmentId === employmentId)?.lines.find((line) => line.lineKey === "annual_leave_settlement")?.amountMinor).toBeGreaterThan(0);
     await approve(run.runId);
     expect(d1.sqlite.prepare("SELECT status FROM hr_payroll_runs WHERE id=?").get(run.runId)).toEqual({ status: "ready" });
     const payment = await request(`${offboardPath()}/payment`, "POST", { runId: run.runId, paidOn: "2026-04-15", paymentReference: "PARTIAL-BANK-001", revision: 1 });
     expect(payment.status, await payment.clone().text()).toBe(200);
-    const approved = await request("/hr/payroll/records/approve", "POST", { records: [{ runId: run.runId, personKind: "employee", personId: otherId }] });
+    const approveOther = () => request("/hr/payroll/records/approve", "POST", { records: [{ runId: run.runId, personKind: "employee", personId: otherId }] });
+    d1.sqlite.prepare("UPDATE hr_annual_leave_entitlements SET entitled_half_hours=entitled_half_hours+1 WHERE employment_id=?").run(employmentId);
+    expect((await approveOther()).status).toBe(409);
+    d1.sqlite.prepare("UPDATE hr_annual_leave_entitlements SET entitled_half_hours=entitled_half_hours-1 WHERE employment_id=?").run(employmentId);
+    d1.sqlite.prepare("UPDATE hr_compensation_versions SET base_amount_minor=3100000 WHERE id='other-salary'").run();
+    expect((await approveOther()).status).toBe(409);
+    d1.sqlite.prepare("UPDATE hr_compensation_versions SET base_amount_minor=3000000 WHERE id='other-salary'").run();
+    const approved = await approveOther();
     expect(approved.status, await approved.clone().text()).toBe(200);
     expect(d1.sqlite.prepare("SELECT status FROM hr_payroll_runs WHERE id=?").get(run.runId)).toEqual({ status: "closed" });
     expect((await request(`/hr/payroll/runs/${run.runId}/withdraw`, "POST", { reason: "已付款不可整批撤回" })).status).toBe(409);
