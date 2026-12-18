@@ -81,6 +81,7 @@ export {
   createHrPayrollAdjustment, deleteHrPayrollAdjustment, listHrPayrollAdjustments, listHrPayrollAdjustmentsForPeriod, updateHrPayrollAdjustment,
   type HrPayrollAdjustmentInput, type HrPayrollAdjustmentItemInput,
 } from "./hr-payroll-adjustments.js";
+export { estimateHrSeverance, calculateSeveranceBases, severanceService, type HrSeveranceInput, type HrSeveranceEstimate, type HrSeveranceSnapshot } from "./hr-severance.js";
 export { createHrOffboarding, getHrOffboarding, getHrOffboardingChecks, updateHrOffboardingPlan, recordHrOffboardingPayment, type HrOffboardingInput, type HrOffboardingPlan } from "./hr-offboarding.js";
 export {
   HrError, archiveHrEmployment, assignHrEmployee, createHrAssignment,

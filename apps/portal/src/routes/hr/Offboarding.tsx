@@ -1,3 +1,4 @@
+import type { HrSeveranceEstimate, HrSeveranceInput } from "@rueisiang/db/hr-severance-fields";
 import { useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { Alert, Button, DataTable, Dialog, FieldGrid, Panel, SelectField, StatusBadge, TextField } from "../../ui/index.js";
@@ -6,6 +7,7 @@ import { useHrQuery, useHrWrite, type Employment, type PayrollRun, type Profile 
 import { InsuranceEditor } from "./InsuranceEditor.js";
 import { PayrollAdjustmentDialog } from "./PayrollAdjustments.js";
 import { payrollLineLabel } from "./PayrollRecordDetail.js";
+import { OffboardingSeverance, SeveranceSummary, severanceSnapshot } from "./OffboardingSeverance.js";
 
 interface OffboardingPlan {
   annualLeaveMonthlyWageMinor: number; bonusMinor: number; severanceMinor: number; noticePayMinor: number;
@@ -14,6 +16,7 @@ interface OffboardingPlan {
 interface Departure extends OffboardingPlan {
   employmentId: string; lastDay: string; reason: "resignation" | "severance" | "other"; note: string; revision: number;
   paidOn: string | null; paymentReference: string | null; paidRunId: string | null;
+  severanceCalculationJson?: string | null;
 }
 export interface OffboardingCheck { key: string; label: string; count: number; blocking: boolean; href: string }
 export interface OffboardingDetail {
@@ -44,7 +47,27 @@ export function OffboardingPlanDialog({ profile, employment, detail, onClose, on
   const [note, setNote] = useState(departure?.note ?? "");
   const [normalWage, setNormalWage] = useState(String((departure?.annualLeaveMonthlyWageMinor ?? detail.suggestedAnnualLeaveMonthlyWageMinor ?? 0) / 100));
   const [bonus, setBonus] = useState(String((departure?.bonusMinor ?? 0) / 100));
-  const [severance, setSeverance] = useState(String((departure?.severanceMinor ?? 0) / 100));
+  const [manualSeverance, setManualSeverance] = useState(String((departure?.severanceMinor ?? 0) / 100));
+  const [storedSeverance] = useState(() => severanceSnapshot(departure?.severanceCalculationJson));
+  const [severanceSettings, setSeveranceSettings] = useState<HrSeveranceInput>(() => ({
+    regime: storedSeverance?.regime ?? (employment.serviceStartOn && employment.serviceStartOn < "2005-07-01" ? "mixed" : "new"),
+    newSystemStartOn: storedSeverance?.newSystemStartOn ?? "2005-07-01", entitled: storedSeverance?.entitled ?? false,
+    mode: storedSeverance?.mode ?? (departure ? "manual" : "auto"),
+    averageWageBasis: storedSeverance?.averageWageSource === "manual" ? storedSeverance.averageWageBasis : "",
+    adjustmentReason: storedSeverance?.adjustmentReason ?? (departure ? "沿用既有人工核定，請核對原始結算依據" : ""),
+  }));
+  const [averageWage, setAverageWage] = useState(storedSeverance?.averageWageSource === "manual" ? String(storedSeverance.monthlyAverageWageMinor! / 100) : "");
+  const [trial, setTrial] = useState<{ signature: string; estimate: HrSeveranceEstimate } | null>(null);
+  const severanceCalculation: HrSeveranceInput = { ...severanceSettings, monthlyAverageWageMinor: averageWage ? Math.round(Number(averageWage) * 100) : null };
+  const trialValues = { lastDay, reason, severanceCalculation: { ...severanceCalculation, mode: "auto", adjustmentReason: "" } };
+  const trialSignature = JSON.stringify(trialValues);
+  const latestTrialSignature = useRef(trialSignature);
+  latestTrialSignature.current = trialSignature;
+  const currentEstimate = trial?.signature === trialSignature ? trial.estimate : null;
+  const entitled = reason === "severance" || reason === "other" && severanceSettings.entitled === true;
+  const automaticMinor = entitled ? currentEstimate?.automaticMinor ?? null : 0;
+  const severance = severanceSettings.mode === "manual" ? manualSeverance : automaticMinor === null ? "" : String(automaticMinor / 100);
+  const estimate = useHrWrite<HrSeveranceEstimate>({ invalidate: false });
   const [noticePay, setNoticePay] = useState(String((departure?.noticePayMinor ?? 0) / 100));
   const [basis, setBasis] = useState(departure?.calculationBasis ?? "");
   const [deferred, setDeferred] = useState(departure?.deferredBonusNote ?? "");
@@ -54,8 +77,19 @@ export function OffboardingPlanDialog({ profile, employment, detail, onClose, on
   const save = useHrWrite();
   const closeRef = useRef<(() => void) | null>(null);
   const checks = useHrQuery<OffboardingDetail>(`/employments/${encodeURIComponent(employment.id)}/offboarding?lastDay=${encodeURIComponent(lastDay)}`, Boolean(lastDay), { keepPreviousData: false });
+  function runSeveranceEstimate() {
+    if (averageWage && (!/^\d+(\.\d{1,2})?$/.test(averageWage) || !Number.isSafeInteger(severanceCalculation.monthlyAverageWageMinor) || severanceCalculation.monthlyAverageWageMinor! <= 0 || !severanceCalculation.averageWageBasis?.trim())) { setMessage("補入月平均工資須為正數、最多兩位小數，並記錄覆核依據。"); return; }
+    setMessage("");
+    estimate.mutate({ path: `/employments/${encodeURIComponent(employment.id)}/offboarding/severance-estimate`, method: "POST", values: trialValues }, { onSuccess: (result) => {
+      if (latestTrialSignature.current === trialSignature) { setTrial({ signature: trialSignature, estimate: result }); setReviewed(false); }
+    } });
+  }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (entitled && !currentEstimate) { setMessage("資遣費資料已變更，請重新自動試算後覆核。"); return; }
+    if (severanceSettings.mode === "auto" && automaticMinor === null) { setMessage("平均工資資料不足，請補覆核值；若改以人工核定，須切換手動調整並填寫原因。"); return; }
+    if (severanceSettings.mode === "manual" && !severanceSettings.adjustmentReason?.trim()) { setMessage("請填寫資遣費手動調整原因。"); return; }
+    if (averageWage && (!/^\d+(\.\d{1,2})?$/.test(averageWage) || !severanceCalculation.averageWageBasis?.trim())) { setMessage("請核對月平均工資與覆核依據。"); return; }
     const amounts = [normalWage, bonus, severance, noticePay].map((value) => Math.round(Number(value) * 100));
     if ([normalWage, bonus, severance, noticePay].some((value) => !/^\d+(\.\d{1,2})?$/.test(value)) || amounts.some((value) => !Number.isSafeInteger(value) || value < 0)) { setMessage("金額請輸入非負數，最多兩位小數。"); return; }
     if (Boolean(deferred.trim()) !== Boolean(dueOn)) { setMessage("待補發項目與預計核算日期必須一起填寫。"); return; }
@@ -63,13 +97,13 @@ export function OffboardingPlanDialog({ profile, employment, detail, onClose, on
     setMessage("");
     save.mutate({ path: `/employments/${encodeURIComponent(employment.id)}/offboarding`, method: departure ? "PATCH" : "POST", values: {
       lastDay, reason, note, revision: departure?.revision ?? employment.revision, reviewed,
-      annualLeaveMonthlyWageMinor: amounts[0]!, bonusMinor: amounts[1]!, severanceMinor: amounts[2]!, noticePayMinor: amounts[3]!, calculationBasis: basis,
+      annualLeaveMonthlyWageMinor: amounts[0]!, bonusMinor: amounts[1]!, severanceMinor: amounts[2]!, severanceCalculation, noticePayMinor: amounts[3]!, calculationBasis: basis,
       deferredBonusNote: deferred, deferredBonusDueOn: dueOn || null,
     } }, { onSuccess: () => { onSaved(); (closeRef.current ?? onClose)(); } });
   }
   return <Dialog title={departure ? "覆核離職結算金額" : "辦理離職"} titleMeta={`${profile.employee.employeeNumber} · ${profile.employee.legalName}`} width={780} manageFocus onClose={onClose} closeRequestRef={closeRef} closeDisabled={save.isPending} formProps={{ onSubmit: submit }} actions={<>
     <Button variant="secondary" disabled={save.isPending} onClick={onClose}>取消</Button>
-    <Button type="submit" tone={departure ? "info" : "danger"} icon={departure ? "check" : "archive"} loading={save.isPending} disabled={!reviewed}>{departure ? "儲存覆核金額" : "確認離職並停用帳號"}</Button>
+    <Button type="submit" tone={departure ? "info" : "danger"} icon={departure ? "check" : "archive"} loading={save.isPending} disabled={!reviewed || Boolean(entitled && !currentEstimate) || (severanceSettings.mode === "auto" && automaticMinor === null)}>{departure ? "儲存覆核金額" : "確認離職並停用帳號"}</Button>
   </>}>
     {!departure ? <Alert tone="warning">確認後立即設為未在職、停用登入帳號並撤銷已記住的手機；保留所有人事與薪資歷史。此操作不是薪資付款，也不提供未來日期預約或沿用原任職復職。</Alert> : <Alert tone="info">修改後舊試算會失效，請刪除舊試算再重新計算。已確定發放或登記付款後不能修改。</Alert>}
     <fieldset disabled={save.isPending} className="m-0 grid min-w-0 gap-5 border-0 p-0">
@@ -81,13 +115,13 @@ export function OffboardingPlanDialog({ profile, employment, detail, onClose, on
         <TextField label="離職說明／法定事由" value={note} required maxLength={1000} disabled={Boolean(departure)} onChange={(event) => setNote(event.target.value)} />
       </section>
       <section className="grid gap-3 border-t border-soft-line pt-4" aria-labelledby="offboarding-amounts"><h3 id="offboarding-amounts" className="m-0">2. 已核定給付（元）</h3>
-        <p className="m-0 text-[13px] text-muted">本薪、敘薪津貼、核准付薪加班及特休餘額沿用薪資引擎。以下是 HR 覆核值，不是自動法定試算。</p>
+        <p className="m-0 text-[13px] text-muted">本薪、敘薪津貼、核准付薪加班及特休餘額沿用薪資引擎。資遣費提供年資與平均工資試算，HR 可覆核後採用或手動調整；其他欄位仍為 HR 核定值。</p>
         <FieldGrid columns={2}>
           <TextField label="特休折現正常工時月工資" type="number" min="0" step="0.01" value={normalWage} required onChange={(event) => setNormalWage(event.target.value)} hint="預帶本薪與固定月給項目，請核對所有正常工時工資。非月薪／未建額度者須另行核算加扣項。" />
           <TextField label="本次已核定績效／獎金" type="number" min="0" step="0.01" value={bonus} required onChange={(event) => setBonus(event.target.value)} hint="取代離職月份的系統績效試算，含應結清的前期績效；敘薪津貼另計，勿重複輸入。" />
-          <TextField label="資遣費" type="number" min="0" step="0.01" value={severance} required onChange={(event) => setSeverance(event.target.value)} hint="請核對新舊制年資、平均工資及法定給付事由。" />
           <TextField label="預告工資" type="number" min="0" step="0.01" value={noticePay} required onChange={(event) => setNoticePay(event.target.value)} />
         </FieldGrid>
+        <OffboardingSeverance reason={reason} value={severanceCalculation} onChange={(value) => { setSeveranceSettings(value); setReviewed(false); }} averageWage={averageWage} onAverageWage={(value) => { setAverageWage(value); setReviewed(false); }} amount={manualSeverance} onAmount={(value) => { setManualSeverance(value); setReviewed(false); }} estimate={currentEstimate} onEstimate={runSeveranceEstimate} pending={estimate.isPending} error={estimate.error?.message ?? null} />
         <TextField label="結算覆核依據" value={basis} required maxLength={1000} onChange={(event) => setBasis(event.target.value)} hint="記錄工資基準、獎金來源、資遣費算式、補休使用及折現、前期未付款、保費與稅款。額外給付及扣繳請登記薪資加扣項。" />
         <FieldGrid columns={2}>
           <TextField label="尚未確定的待補發項目（選填）" value={deferred} maxLength={1000} onChange={(event) => setDeferred(event.target.value)} hint="填寫項目、待確認原因及負責人；未知金額不當成零，也不表示已結清。" />
@@ -97,7 +131,7 @@ export function OffboardingPlanDialog({ profile, employment, detail, onClose, on
       <section className="grid gap-2 border-t border-soft-line pt-4" aria-labelledby="offboarding-checks"><h3 id="offboarding-checks" className="m-0">3. 結算前檢查</h3>
         <p className="m-0 text-[13px] text-muted">待辦不影響立即停權；需處理後才能試算及確定發放。歷史補休、整日無打卡及前期未付款仍須人工覆核。</p>
         {checks.isPending ? <p role="status">正在檢查假勤與投保資料…</p> : checks.error ? <Alert tone="danger">{checks.error.message}</Alert> : checks.data ? <OffboardingChecks checks={checks.data.checks} /> : null}
-        <label className="flex cursor-pointer items-start gap-3 rounded-field bg-brand/5 p-3 text-[13px]"><input className="mt-0.5 size-4 shrink-0 accent-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-secondary" type="checkbox" checked={reviewed} onChange={(event) => setReviewed(event.target.checked)} required /><span>我已核對已知給付、特休適用與額度、補休、前期未付款、保費及稅款；尚未確定的款項已另外列明。確認離職後帳號立即停用，薪資仍需另行試算、覆核及付款。</span></label>
+        <label className="flex cursor-pointer items-start gap-3 rounded-field bg-brand/5 p-3 text-[13px]"><input className="mt-0.5 size-4 shrink-0 accent-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-secondary" type="checkbox" checked={reviewed} onChange={(event) => setReviewed(event.target.checked)} required /><span>我已確認法定給付事由、勞退新舊制年資與平均工資，並核對已知給付、特休適用與額度、補休、前期未付款、保費及稅款；尚未確定的款項已另外列明。確認離職後帳號立即停用，薪資仍需另行試算、覆核及付款。</span></label>
       </section>
     </fieldset>
     {message || save.error ? <Alert tone="danger">{message || save.error?.message}</Alert> : null}
@@ -151,6 +185,7 @@ export function OffboardingPanel({ profile, employment, open, onClose, onOpen, o
   const [payDate, setPayDate] = useState(today());
   const data = detail.data;
   const departure = data?.departure;
+  const savedSeverance = severanceSnapshot(departure?.severanceCalculationJson);
   const run = data?.runs.find((item) => item.closed) ?? data?.runs.find((item) => item.status === "ready" && !item.withdrawn);
   const payroll = useHrQuery<{ run: PayrollRun }>(`/payroll/runs/${encodeURIComponent(run?.runId ?? "")}`, Boolean(run), { keepPreviousData: false });
   const statement = payroll.data?.run.employees.find((employee) => employee.employmentId === employment.id);
@@ -166,6 +201,7 @@ export function OffboardingPanel({ profile, employment, open, onClose, onOpen, o
           <div><dt>本次款項</dt><dd><StatusBadge tone={departure.paidOn ? "success" : "warning"}>{departure.paidOn ? "本次已付款" : run?.closed ? "已核定，待實際付款" : "待結算"}</StatusBadge></dd></div>
         </dl>
         <p className="m-0 text-[13px] text-muted">離職說明：{departure.note}</p>
+        {savedSeverance && (savedSeverance.entitled || savedSeverance.finalMinor > 0) ? <section className="grid gap-3" aria-label="資遣費核定紀錄"><h3 className="m-0">資遣費核定 {money(savedSeverance.finalMinor)}</h3><SeveranceSummary estimate={savedSeverance} />{savedSeverance.mode === "manual" ? <Alert tone="info">手動調整原因：{savedSeverance.adjustmentReason}。保留系統原試算，不視為自動核定或已付款。</Alert> : null}</section> : null}
         {departure.deferredBonusNote ? <Alert tone="warning">尚有待補發：{departure.deferredBonusNote}。預計 {departure.deferredBonusDueOn} 核算；本次付款不代表全部付清，第一版保留追蹤紀錄，補發須另外辦理。</Alert> : null}
         <div><h3 className="m-0">結算待辦</h3><OffboardingChecks checks={data.checks} onCorrectClock={!run?.closed && !departure.paidOn ? () => setClockOpen(true) : undefined} /></div>
         <div className="flex flex-wrap gap-2">

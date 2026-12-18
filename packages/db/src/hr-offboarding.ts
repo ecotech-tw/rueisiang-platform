@@ -2,6 +2,7 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import type { Database } from "./client.js";
 import { HrError, writeHrMutation, type HrActor } from "./hr-people.js";
 import { payrollAdjustmentCanEdit } from "./hr-payroll-adjustments.js";
+import { hrSeveranceNeedsReview, resolveHrSeverance, type HrSeveranceInput } from "./hr-severance.js";
 import { users } from "./schema/auth.js";
 import { hrEmployments, hrEmploymentServicePeriods } from "./schema/hr-people.js";
 import { hrOffboardings } from "./schema/hr-offboarding.js";
@@ -13,6 +14,7 @@ export interface HrOffboardingPlan {
   annualLeaveMonthlyWageMinor: number;
   bonusMinor: number;
   severanceMinor: number;
+  severanceCalculation: HrSeveranceInput;
   noticePayMinor: number;
   calculationBasis: string;
   deferredBonusNote: string;
@@ -71,7 +73,10 @@ export async function getHrOffboardingChecks(db: Database, employmentId: string,
       WHERE employment_id=${employmentId} AND occurred_at < ${endUtc} AND occurred_at >= ${taipeiMidnightUtc(`${lastDay.slice(0, 7)}-01`)}
       GROUP BY day HAVING count(*)=1)) AS missingPunch`);
   const row = result[0]!;
+  const [departure] = await db.select().from(hrOffboardings).where(eq(hrOffboardings.employmentId, employmentId)).limit(1);
+  const severanceNeedsReview = departure ? await hrSeveranceNeedsReview(db, employmentId, departure.reason, departure.lastDay, departure.severanceCalculationJson) : false;
   return [
+    { key: "severance_source", label: "資遣費年資／歷史薪資來源已變更（須重新覆核結算金額）", count: severanceNeedsReview ? 1 : 0, blocking: !departure?.paidOn, href: `/hr/employees/${encodeURIComponent(employmentId)}#employee-offboarding` },
     { key: "leave", label: "未完成請假申請", count: row.pendingLeave, blocking: true, href: "/hr/requests" },
     { key: "overtime", label: "未完成加班申請", count: row.pendingOvertime, blocking: true, href: "/hr/requests" },
     { key: "correction", label: "未完成補打卡申請", count: row.pendingCorrection, blocking: true, href: "/hr/requests" },
@@ -122,6 +127,7 @@ export async function createHrOffboarding(db: Database, employmentId: string, in
     .innerJoin(hrPayrollRuns, eq(hrPayrollRuns.id, hrPayslips.payrollRunId)).innerJoin(hrPayrollPeriods, eq(hrPayrollPeriods.id, hrPayrollRuns.payrollPeriodId))
     .where(and(eq(hrPayslips.employmentId, employmentId), sql`${hrPayrollPeriods.periodKey} >= ${input.lastDay.slice(0, 7)}`)).limit(1);
   if (existingPayroll) throw new HrError(409, "離職月份或之後已有薪資試算／結帳紀錄。請先處理既有紀錄，再辦理離職，避免重複或覆寫已發金額。 ");
+  const severance = await resolveHrSeverance(db, employmentId, input.lastDay, input.reason, input.severanceCalculation, input.severanceMinor);
   const end = offboardingNextDay(input.lastDay);
   const statements = [
     sql`UPDATE hr_employments SET archived_at=CURRENT_TIMESTAMP, revision=revision+1, updated_at=CURRENT_TIMESTAMP
@@ -135,12 +141,12 @@ export async function createHrOffboarding(db: Database, employmentId: string, in
       WHERE id=${employee.userId} AND (NOT EXISTS (SELECT 1 FROM user_role_assignments a JOIN roles r ON r.id=a.role_id WHERE a.user_id=${employee.userId} AND r.role_key='admin')
         OR EXISTS (SELECT 1 FROM users u JOIN user_role_assignments a ON a.user_id=u.id JOIN roles r ON r.id=a.role_id WHERE u.id<>${employee.userId} AND u.status='active' AND r.role_key='admin')) RETURNING id`,
     sql`UPDATE auth_device_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=${employee.userId} AND revoked_at IS NULL RETURNING id`,
-    sql`INSERT INTO hr_offboardings (employment_id, last_day, reason, note, annual_leave_monthly_wage_minor, bonus_minor, severance_minor, notice_pay_minor, calculation_basis, deferred_bonus_note, deferred_bonus_due_on, created_by)
-      VALUES (${employmentId}, ${input.lastDay}, ${input.reason}, ${input.note.trim()}, ${input.annualLeaveMonthlyWageMinor}, ${input.bonusMinor}, ${input.severanceMinor}, ${input.noticePayMinor}, ${input.calculationBasis.trim()}, ${input.deferredBonusNote.trim()}, ${input.deferredBonusDueOn}, ${actor.id}) RETURNING employment_id`,
+    sql`INSERT INTO hr_offboardings (employment_id, last_day, reason, note, annual_leave_monthly_wage_minor, bonus_minor, severance_minor, severance_calculation_json, notice_pay_minor, calculation_basis, deferred_bonus_note, deferred_bonus_due_on, created_by)
+      VALUES (${employmentId}, ${input.lastDay}, ${input.reason}, ${input.note.trim()}, ${input.annualLeaveMonthlyWageMinor}, ${input.bonusMinor}, ${severance.finalMinor}, ${JSON.stringify(severance)}, ${input.noticePayMinor}, ${input.calculationBasis.trim()}, ${input.deferredBonusNote.trim()}, ${input.deferredBonusDueOn}, ${actor.id}) RETURNING employment_id`,
     sql`UPDATE hr_employee_scopes SET valid_to=${end}, revision=revision+1, updated_at=CURRENT_TIMESTAMP WHERE employment_id=${employmentId} AND valid_from < ${end} AND (valid_to IS NULL OR valid_to > ${end}) RETURNING id`,
     sql`UPDATE hr_employee_attendance_locations SET valid_to=${end}, revision=revision+1, updated_at=CURRENT_TIMESTAMP WHERE employment_id=${employmentId} AND valid_from < ${end} AND (valid_to IS NULL OR valid_to > ${end}) RETURNING id`,
   ];
-  await writeHrMutation(db, statements, employmentId, actor, "employee_offboarded", "離職資料已變更、已有薪資試算／背景工作，或帳號是最後一位管理者，請確認後重試。", { allowEmptyMutationIndexes: new Set([2, 4, 5]), activity: { summary: "辦理離職並停用帳號", payload: { employmentId, lastDay: input.lastDay, reason: input.reason, userId: employee.userId } } });
+  await writeHrMutation(db, statements, employmentId, actor, "employee_offboarded", "離職資料已變更、已有薪資試算／背景工作，或帳號是最後一位管理者，請確認後重試。", { allowEmptyMutationIndexes: new Set([2, 4, 5]), activity: { summary: "辦理離職並停用帳號", payload: { employmentId, lastDay: input.lastDay, reason: input.reason, userId: employee.userId, severance } } });
   return { id: employmentId };
 }
 
@@ -150,8 +156,9 @@ export async function updateHrOffboardingPlan(db: Database, employmentId: string
   if (!departure) throw new HrError(404, "找不到離職案件。 ");
   if (input.reviewed !== true || !Number.isSafeInteger(input.revision) || input.revision < 1) throw new HrError(400, "請確認版本與結算覆核聲明。 ");
   if (input.deferredBonusDueOn && input.deferredBonusDueOn < departure.lastDay) throw new HrError(400, "待補發核算日期不能早於離職日。 ");
-  await writeHrMutation(db, sql`UPDATE hr_offboardings SET annual_leave_monthly_wage_minor=${input.annualLeaveMonthlyWageMinor}, bonus_minor=${input.bonusMinor}, severance_minor=${input.severanceMinor}, notice_pay_minor=${input.noticePayMinor}, calculation_basis=${input.calculationBasis.trim()}, deferred_bonus_note=${input.deferredBonusNote.trim()}, deferred_bonus_due_on=${input.deferredBonusDueOn}, revision=revision+1, updated_at=CURRENT_TIMESTAMP
-    WHERE employment_id=${employmentId} AND revision=${input.revision} AND paid_run_id IS NULL AND ${payrollAdjustmentCanEdit(employmentId, departure.lastDay.slice(0, 7))} RETURNING employment_id`, employmentId, actor, "offboarding_plan_updated", "離職結算已確定發放或版本已變更，不能修改；請先處理原試算。", { activity: { summary: "離職結算覆核金額更新" } });
+  const severance = await resolveHrSeverance(db, employmentId, departure.lastDay, departure.reason, input.severanceCalculation, input.severanceMinor);
+  await writeHrMutation(db, sql`UPDATE hr_offboardings SET annual_leave_monthly_wage_minor=${input.annualLeaveMonthlyWageMinor}, bonus_minor=${input.bonusMinor}, severance_minor=${severance.finalMinor}, severance_calculation_json=${JSON.stringify(severance)}, notice_pay_minor=${input.noticePayMinor}, calculation_basis=${input.calculationBasis.trim()}, deferred_bonus_note=${input.deferredBonusNote.trim()}, deferred_bonus_due_on=${input.deferredBonusDueOn}, revision=revision+1, updated_at=CURRENT_TIMESTAMP
+    WHERE employment_id=${employmentId} AND revision=${input.revision} AND paid_run_id IS NULL AND ${payrollAdjustmentCanEdit(employmentId, departure.lastDay.slice(0, 7))} RETURNING employment_id`, employmentId, actor, "offboarding_plan_updated", "離職結算已確定發放或版本已變更，不能修改；請先處理原試算。", { activity: { summary: "離職結算覆核金額更新", payload: { severance } } });
   return { id: employmentId };
 }
 

@@ -100,12 +100,12 @@ function payrollFormulaTotal(parts: PayrollCalculationPart[], totalMinor: number
 const PAYROLL_DEMO_WARNING = "本版未計算勞健保扣款：員工尚未建立有效的加保版本。";
 const PAYROLL_RUN_NAME_MAX_LENGTH = 20;
 const PAYROLL_RUN_NAME_ELLIPSIS = "...";
-const PAYROLL_ENGINE_VERSION = "hr-payroll-demo-v11";
+const PAYROLL_ENGINE_VERSION = "hr-payroll-demo-v12";
 const offboardingLastDay = sql<string | null>`(SELECT last_day FROM hr_offboardings WHERE employment_id=${hrEmployments.id})`;
 const offboardingSourceFields = {
   employmentId: hrOffboardings.employmentId, lastDay: hrOffboardings.lastDay, reason: hrOffboardings.reason,
   annualLeaveMonthlyWageMinor: hrOffboardings.annualLeaveMonthlyWageMinor, bonusMinor: hrOffboardings.bonusMinor,
-  severanceMinor: hrOffboardings.severanceMinor, noticePayMinor: hrOffboardings.noticePayMinor,
+  severanceMinor: hrOffboardings.severanceMinor, severanceCalculationJson: hrOffboardings.severanceCalculationJson, noticePayMinor: hrOffboardings.noticePayMinor,
   calculationBasis: hrOffboardings.calculationBasis, deferredBonusNote: hrOffboardings.deferredBonusNote, deferredBonusDueOn: hrOffboardings.deferredBonusDueOn,
 };
 function payrollEligibleEmployment(period: { start: string; end: string }) {
@@ -2360,10 +2360,14 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
     if (departure) {
       for (const [lineKey, itemName, amountMinor] of [
         ["offboarding_bonus", "離職核定獎金", departure.bonusMinor],
-        ["severance_pay", "資遣費（HR 覆核）", departure.severanceMinor],
+        ["severance_pay", "資遣費", departure.severanceMinor],
         ["notice_pay", "預告工資（HR 覆核）", departure.noticePayMinor],
       ] as const) {
-        if (amountMinor > 0) lines.push({ lineKey, direction: "earning", amountMinor, explanation: { itemName, lastDay: departure.lastDay, formulaDetail: `HR 核定 ${payrollFormulaMoney(amountMinor)}；${departure.calculationBasis}`, calculationBasis: departure.calculationBasis } });
+        if (amountMinor > 0) {
+          const severance = lineKey === "severance_pay" && departure.severanceCalculationJson ? JSON.parse(departure.severanceCalculationJson) as { formula: string; automaticMinor: number | null; adjustmentReason: string } : null;
+          const formulaDetail = severance ? `${severance.formula} 原試算 ${severance.automaticMinor === null ? "資料不足" : payrollFormulaMoney(severance.automaticMinor)}；HR 核定 ${payrollFormulaMoney(amountMinor)}${severance.adjustmentReason ? `；調整原因：${severance.adjustmentReason}` : ""}；${departure.calculationBasis}` : `HR 核定 ${payrollFormulaMoney(amountMinor)}；${departure.calculationBasis}`;
+          lines.push({ lineKey, direction: "earning", amountMinor, explanation: { itemName, lastDay: departure.lastDay, formulaDetail, calculationBasis: departure.calculationBasis, ...(severance ? { severanceCalculation: severance } : {}) } });
+        }
       }
       calculationWarnings.add(`${employee.employeeName}：離職月份績效改採 HR 核定獎金，不再疊加系統業績獎金；固定敘薪項目仍依原規則計算。請覆核補休折現、前期未付款及稅款加扣項。`);
       if (departure.deferredBonusNote) calculationWarnings.add(`${employee.employeeName} 尚有待補發：${departure.deferredBonusNote}（預計 ${departure.deferredBonusDueOn} 核算）；本次未包含此未知金額，不代表全部付清。`);

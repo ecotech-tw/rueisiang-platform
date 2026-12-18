@@ -1,5 +1,5 @@
 import { SESSION_COOKIE, newSessionClaims, signSession } from "@rueisiang/auth";
-import { calculateHrPayroll, createDatabase, createDeviceSession, createHrOffboarding, ensureHrAnnualLeaveEntitlements, recordLogin, syncSystemRoles, type HrPayrollRunResult } from "@rueisiang/db";
+import { calculateHrPayroll, createDatabase, createDeviceSession, createHrOffboarding, ensureHrAnnualLeaveEntitlements, recordLogin, syncSystemRoles, type HrPayrollRunResult, type HrSeveranceEstimate } from "@rueisiang/db";
 import { hrCompensationVersions, userPermissionGrants, userRoleAssignments, users } from "@rueisiang/db/schema";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -11,7 +11,7 @@ let d1: LocalD1;
 let cookies: Record<string, string>;
 let employmentId: string;
 const db = () => createDatabase(d1 as never);
-const plan = { annualLeaveMonthlyWageMinor: 3_600_000, bonusMinor: 100_000, severanceMinor: 500_000, noticePayMinor: 200_000, calculationBasis: "已核對正常工時工資、核定獎金、資遣費算式；補休、前期款項、保費及稅款另已核對。", deferredBonusNote: "", deferredBonusDueOn: null, reviewed: true };
+const plan = { annualLeaveMonthlyWageMinor: 3_600_000, bonusMinor: 100_000, severanceMinor: 500_000, severanceCalculation: { regime: "new" as const, mode: "manual" as const, monthlyAverageWageMinor: 3_600_000, averageWageBasis: "已核對實際期間工資與法定排除期日", adjustmentReason: "依勞資協議覆核調整" }, noticePayMinor: 200_000, calculationBasis: "已核對正常工時工資、核定獎金、資遣費算式；補休、前期款項、保費及稅款另已核對。", deferredBonusNote: "", deferredBonusDueOn: null, reviewed: true };
 const input = () => ({ ...plan, lastDay: "2026-04-15", reason: "severance", note: "業務緊縮，依法辦理", revision: 1 });
 function request(path: string, method = "GET", payload?: Record<string, unknown>, actor = "admin") {
   return app.fetch(new Request(`https://test.local/api${path}`, { method, headers: { "Content-Type": "application/json", Cookie: cookies[actor] ?? "" }, ...(payload ? { body: JSON.stringify(payload) } : {}) }), { DB: d1, AUTH_SESSION_SECRET: SECRET, GOOGLE_OAUTH_CLIENT_ID: "test", GOOGLE_OAUTH_CLIENT_SECRET: "test" } as never);
@@ -330,5 +330,157 @@ describe("即時離職與最後薪資", () => {
     await recordLogin(db(), "employee", { googleSubject: "old-login", name: "同仁", pictureUrl: "" });
     const [user] = await db().select().from(users).where(eq(users.id, "employee"));
     expect(user?.status).toBe("disabled");
+  });
+});
+
+async function previewSeverance(values: Record<string, unknown> = {}, lastDay = "2026-04-15", reason = "severance") {
+  const response = await request(`${offboardPath()}/severance-estimate`, "POST", { lastDay, reason, severanceCalculation: { regime: "new", mode: "auto", ...values } });
+  expect(response.status, await response.clone().text()).toBe(200);
+  return await response.json() as HrSeveranceEstimate;
+}
+async function approvedSixMonths(prepare?: () => void | Promise<void>) {
+  d1.sqlite.prepare("UPDATE hr_employment_service_periods SET service_start_on='2025-10-01' WHERE employment_id=?").run(employmentId);
+  d1.sqlite.prepare("UPDATE hr_compensation_versions SET valid_from='2025-10-01' WHERE id='salary'").run();
+  await prepare?.();
+  const runIds: string[] = [];
+  for (const periodKey of ["2025-10", "2025-11", "2025-12", "2026-01", "2026-02", "2026-03"]) {
+    const run = await calculateHrPayroll(db(), { periodKey, employeeUserIds: ["employee"], workerIds: [] }, { id: "admin", email: "admin@example.test" });
+    await approve(run.runId);
+    runIds.push(run.runId);
+  }
+  return runIds;
+}
+
+describe("資遣費自動試算與手動調整", () => {
+  it("試算唯讀；不足六個月或畸零月份不以最後底薪與零元補齊", async () => {
+    const estimate = await previewSeverance();
+    expect(estimate).toMatchObject({ automaticMinor: null, monthlyAverageWageMinor: null, newService: { years: 0, months: 3, days: 15 }, newBase720ths: 105, averagePeriod: { start: "2026-01-01", endExclusive: "2026-04-15" } });
+    expect(estimate.warnings.join()).toContain("畸零月份");
+    expect(d1.sqlite.prepare("SELECT status FROM users WHERE id='employee'").get()).toEqual({ status: "active" });
+    expect(d1.sqlite.prepare("SELECT count(*) AS n FROM hr_offboardings").get()).toEqual({ n: 0 });
+    expect(d1.sqlite.prepare("SELECT count(*) AS n FROM hr_payroll_runs").get()).toEqual({ n: 0 });
+  });
+
+  it("HR 補正月平均工資後自動按年資試算；核定金額與原算式進薪資單，不另發一筆", async () => {
+    const severanceCalculation = { regime: "new", mode: "auto", monthlyAverageWageMinor: 4_000_000, averageWageBasis: "2026-01-01 至 04-14 實際工資，已扣除法定排除期間，換算月平均" };
+    const estimate = await previewSeverance(severanceCalculation);
+    expect(estimate.automaticMinor).toBe(583400);
+    await offboard({ severanceMinor: estimate.automaticMinor, severanceCalculation });
+    const record = d1.sqlite.prepare("SELECT severance_calculation_json AS json FROM hr_offboardings WHERE employment_id=?").get(employmentId) as { json: string };
+    expect(JSON.parse(record.json)).toMatchObject({ automaticMinor: 583400, finalMinor: 583400, averageWageSource: "manual", mode: "auto", monthlyAverageWageMinor: 4_000_000 });
+    const run = await calculate();
+    expect(run.employees[0]!.lines.filter((line) => line.lineKey === "severance_pay")).toEqual([expect.objectContaining({ amountMinor: 583400, explanation: expect.objectContaining({ severanceCalculation: expect.objectContaining({ automaticMinor: 583400, finalMinor: 583400 }), formulaDetail: expect.stringContaining("原試算") }) })]);
+    await approve(run.runId);
+    expect((await request("/hr/payroll/calculate", "POST", { periodKey: "2026-04", employeeUserIds: ["employee"], workerIds: [] })).status).toBe(409);
+  });
+
+  it("混合年資的新舊制金額各自進位至元後合計，不合併分數後才進位", async () => {
+    d1.sqlite.prepare("UPDATE hr_employment_service_periods SET service_start_on='2005-06-01' WHERE employment_id=?").run(employmentId);
+    const estimate = await previewSeverance({ regime: "mixed", newSystemStartOn: "2005-07-01", monthlyAverageWageMinor: 4000000, averageWageBasis: "人工覆核期間與工資" }, "2005-07-01");
+    expect(estimate).toMatchObject({ oldBaseTwelfths: 1, newBase720ths: 1, automaticMinor: 339000 });
+    expect(estimate.formula).toContain("各自無條件進位至元");
+  });
+
+  it("自動模式拒絕缺資料、偽造金額或失效試算；失敗不先停權", async () => {
+    const incomplete = await request(offboardPath(), "POST", { ...input(), severanceMinor: 0, severanceCalculation: { regime: "new", mode: "auto" } });
+    expect(incomplete.status).toBe(409);
+    const changed = await request(offboardPath(), "POST", { ...input(), severanceMinor: 1, severanceCalculation: { ...plan.severanceCalculation, mode: "auto" } });
+    expect(changed.status).toBe(409);
+    expect(d1.sqlite.prepare("SELECT status FROM users WHERE id='employee'").get()).toEqual({ status: "active" });
+  });
+
+  it("手動調整須填原因，原試算與核定差額均保留在案件、操作紀錄及薪資單", async () => {
+    const missingReason = await request(offboardPath(), "POST", { ...input(), severanceCalculation: { ...plan.severanceCalculation, adjustmentReason: "" } });
+    expect(missingReason.status).toBe(400);
+    await offboard();
+    const row = d1.sqlite.prepare("SELECT severance_calculation_json AS json FROM hr_offboardings").get() as { json: string };
+    expect(JSON.parse(row.json)).toMatchObject({ automaticMinor: 525000, finalMinor: 500000, adjustmentReason: "依勞資協議覆核調整", mode: "manual" });
+    const event = d1.sqlite.prepare("SELECT payload_json AS json FROM activity_events WHERE event_type='employee_offboarded'").get() as { json: string };
+    expect(JSON.parse(event.json).severance).toMatchObject({ automaticMinor: 525000, finalMinor: 500000, averageWageBasis: plan.severanceCalculation.averageWageBasis });
+    const run = await calculate();
+    expect(run.employees[0]!.lines.find((line) => line.lineKey === "severance_pay")?.explanation.formulaDetail).toContain("調整原因");
+  });
+
+  it("無法自動判定平均工資時，明確人工核定仍保留未知基準，不寫假零試算", async () => {
+    await offboard({ severanceMinor: 800000, severanceCalculation: { regime: "new", mode: "manual", adjustmentReason: "依外部法務核算表 A-123 核定，平台沒有完整歷史工資" } });
+    const row = d1.sqlite.prepare("SELECT severance_calculation_json AS json FROM hr_offboardings").get() as { json: string };
+    expect(JSON.parse(row.json)).toMatchObject({ automaticMinor: null, finalMinor: 800000 });
+    const run = await calculate();
+    await approve(run.runId);
+    const detail = await (await request(offboardPath())).json() as { checks: { key: string; count: number }[] };
+    expect(detail.checks.find((check) => check.key === "severance_source")?.count).toBe(0);
+  });
+
+  it("自願離職不推定法定資遣費；其他法定終止可明確勾選給付事由", async () => {
+    expect((await previewSeverance({}, "2026-04-15", "resignation")).automaticMinor).toBe(0);
+    expect((await previewSeverance({}, "2026-04-15", "other")).automaticMinor).toBe(0);
+    expect((await previewSeverance({ ...plan.severanceCalculation, entitled: true }, "2026-04-15", "other")).automaticMinor).toBe(525000);
+  });
+
+  it.each([0, -1, 0.1, 100_000_000_001])("拒絕非法月平均工資 %s", async (amount) => {
+    const response = await request(`${offboardPath()}/severance-estimate`, "POST", { lastDay: "2026-04-15", reason: "severance", severanceCalculation: { ...plan.severanceCalculation, monthlyAverageWageMinor: amount } });
+    expect(response.status).toBe(400);
+  });
+  it("人工平均工資須有來源說明；一般主管和本人不能讀取試算", async () => {
+    const payload = { lastDay: "2026-04-15", reason: "severance", severanceCalculation: { ...plan.severanceCalculation, averageWageBasis: "" } };
+    expect((await request(`${offboardPath()}/severance-estimate`, "POST", payload)).status).toBe(400);
+    for (const actor of ["viewer", "employee"]) expect((await request(`${offboardPath()}/severance-estimate`, "POST", payload, actor)).status).toBe(403);
+  });
+
+  it("完整六個月已核定薪資自動取平均；採本人 claim，無須整批關帳", async () => {
+    const runs = await approvedSixMonths();
+    const estimate = await previewSeverance({}, "2026-04-01");
+    expect(estimate).toMatchObject({ averageWageSource: "payroll", monthlyAverageWageMinor: 3600000, automaticMinor: 905000, averageWageFraction: { numeratorMinor: 21600000, denominator: 6 } });
+    expect(estimate.wageMonths.map((month) => month.runId)).toEqual(runs);
+    expect(estimate.wageMonths.every((month) => month.issue === null)).toBe(true);
+    await offboard({ lastDay: "2026-04-01", severanceMinor: estimate.automaticMinor, severanceCalculation: { regime: "new", mode: "auto" } });
+    const run = await calculate();
+    await approve(run.runId);
+  });
+
+  it("平均工資保留分數到最後才捨入，避免先捨入月平均後放大誤差", async () => {
+    d1.sqlite.prepare("UPDATE hr_compensation_versions SET valid_from='2025-10-01', valid_to='2025-11-01', base_amount_minor=3600001 WHERE id='salary'").run();
+    await db().insert(hrCompensationVersions).values({ id: "salary-next", employmentId, versionNumber: 2, validFrom: "2025-11-01", payBasis: "monthly", baseAmountMinor: 3600000, createdBy: "admin" });
+    await approvedSixMonths();
+    d1.sqlite.prepare("UPDATE hr_employment_service_periods SET service_start_on='2010-01-01' WHERE employment_id=?").run(employmentId);
+    const estimate = await previewSeverance({}, "2026-04-01");
+    expect(estimate).toMatchObject({ monthlyAverageWageMinor: 3600000, averageWageFraction: { numeratorMinor: 21600001, denominator: 6 }, newBase720ths: 4320, automaticMinor: 21600100 });
+  });
+
+  it("歷史已核定薪資撤回後，舊自動平均失效，一般及專用結算入口都要求重新覆核", async () => {
+    const runs = await approvedSixMonths();
+    const estimate = await previewSeverance({}, "2026-04-01");
+    await offboard({ lastDay: "2026-04-01", severanceMinor: estimate.automaticMinor, severanceCalculation: { regime: "new", mode: "auto" } });
+    const withdrawal = await request(`/hr/payroll/records/${runs[0]}/employee/${employmentId}/withdraw`, "POST", { reason: "十月薪資來源待修正" });
+    expect(withdrawal.status, await withdrawal.clone().text()).toBe(200);
+    const detail = await (await request(offboardPath())).json() as { checks: { key: string; count: number }[] };
+    expect(detail.checks.find((check) => check.key === "severance_source")?.count).toBe(1);
+    expect((await request(`${offboardPath()}/calculate`, "POST", { payDate: "2026-04-15" })).status).toBe(409);
+    expect((await request("/hr/payroll/calculate", "POST", { periodKey: "2026-04", employeeUserIds: ["employee"], workerIds: [] })).status).toBe(409);
+    const changed = await previewSeverance({}, "2026-04-01");
+    expect(changed.automaticMinor).toBeNull();
+  });
+
+  it.each(["leave", "adjustment"])("六個月齊全但有 %s，仍須核對排除期日／工資歸屬", async (kind) => {
+    await approvedSixMonths(async () => {
+      if (kind === "leave") {
+        d1.sqlite.prepare("INSERT INTO hr_leave_types (id, name, default_pay_rate_ppm, created_by) VALUES ('sick-source', '病假來源', 500000, 'admin')").run();
+        d1.sqlite.prepare("INSERT INTO hr_monthly_leave_entries (id, employment_id, leave_type_id, leave_date, hours_half_units, pay_rate_ppm, deduction_amount, created_by, updated_by) VALUES ('sick-entry', ?, 'sick-source', '2025-10-15', 4, 500000, 150, 'admin', 'admin')").run(employmentId);
+      } else {
+        const response = await request("/hr/payroll/adjustments", "POST", { employmentId, effectivePeriodKey: "2025-10", reason: "跨期補發，需人工判斷歸屬", items: [{ itemName: "前期差額", amountMinor: 50000 }] });
+        expect(response.status, await response.clone().text()).toBe(201);
+      }
+    });
+    const estimate = await previewSeverance({}, "2026-04-01");
+    expect(estimate.wageMonths).toHaveLength(6);
+    expect(estimate.automaticMinor).toBeNull();
+    expect(estimate.warnings.join()).toContain(kind === "leave" ? "法定排除期日" : "人工判定");
+    expect((await previewSeverance(plan.severanceCalculation, "2026-04-01")).automaticMinor).toBe(905000);
+  });
+
+  it("年資更正後，原手動核定案件亦須重新覆核，不沿用失效原試算", async () => {
+    await offboard();
+    d1.sqlite.prepare("UPDATE hr_employment_service_periods SET service_start_on='2025-01-01' WHERE employment_id=?").run(employmentId);
+    expect((await request(`${offboardPath()}/calculate`, "POST", { payDate: "2026-04-15" })).status).toBe(409);
   });
 });

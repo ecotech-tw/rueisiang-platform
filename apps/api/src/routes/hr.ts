@@ -1,6 +1,6 @@
 import { DEVICE_SESSION_COOKIE, SESSION_COOKIE, can, clearCookie, readCookie, verifySession } from "@rueisiang/auth";
 import {
-  createHrOffboarding, getHrOffboarding, createHrOffboardingClockCorrection, updateHrOffboardingPlan, recordHrOffboardingPayment, type HrOffboardingPlan,
+  createHrOffboarding, getHrOffboarding, createHrOffboardingClockCorrection, updateHrOffboardingPlan, recordHrOffboardingPayment, estimateHrSeverance, type HrOffboardingPlan, type HrSeveranceInput,
   AccountingError, cancelMyExpense, isMyExpense, listExpenseEditHistory, listExpenseFormOptions, listMyExpenses, resolveExpenseSubmitter,
   HrError, HrInsuranceRateError, HrRfidError, HR_ATTENDANCE_LOCATION_PAGE_SIZES, HR_EMPLOYEE_PAGE_SIZES, archiveHrEmployment, assignHrEmployee, beginHrRfidEnrollment, cancelHrRfidEnrollment, checkHrClockLocation, confirmHrRfidEnrollment, createHrAssignment, createHrAttendanceLocation, createHrAttendanceLocationAssignment, createHrClockEvent,
   cancelHrFormRequest, createHrCompensationVersion, deleteHrFormRequestDraft, voidHrCompensationVersion, createHrFormRequest, createHrInsuranceVersions, voidHrInsuranceVersions, endHrAssignment, endHrAttendanceLocationAssignment, getHrAttendanceLocation, getHrClockCalendar, getHrClockMapCenters, getHrOverview, getHrPerson,
@@ -55,11 +55,22 @@ const requireOffboardingAdmin = createMiddleware<AppEnv>(async (c, next) => {
   if (!await isHrAdministrator(c.get("db"), c.get("user").id)) throw new HTTPException(403, { message: "離職結算僅限全平台 HR 管理者。" });
   await next();
 });
+function severanceInput(input: Record<string, unknown>): HrSeveranceInput {
+  const raw = input.severanceCalculation;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new HTTPException(400, { message: "請提供資遣費試算與調整資料。" });
+  const value = raw as Record<string, unknown>;
+  const regime = value.regime, mode = value.mode;
+  if (regime !== "new" && regime !== "old" && regime !== "mixed" || mode !== "auto" && mode !== "manual") throw new HTTPException(400, { message: "資遣費制度或金額模式不正確。" });
+  return { regime, mode, newSystemStartOn: date(value, "newSystemStartOn", true), entitled: booleanValue(value, "entitled", "資遣給付事由", false),
+    monthlyAverageWageMinor: value.monthlyAverageWageMinor === undefined || value.monthlyAverageWageMinor === null ? null : integerValue(value, "monthlyAverageWageMinor", "月平均工資（分）", 1, 100_000_000_000),
+    averageWageBasis: nullableText(value, "averageWageBasis", "平均工資覆核依據", 1000) ?? "", adjustmentReason: nullableText(value, "adjustmentReason", "資遣費調整原因", 1000) ?? "" };
+}
 function offboardingPlan(input: Record<string, unknown>): HrOffboardingPlan {
   return {
     annualLeaveMonthlyWageMinor: integerValue(input, "annualLeaveMonthlyWageMinor", "特休折現正常工時月工資（分）", 0, 100_000_000_000),
     bonusMinor: integerValue(input, "bonusMinor", "已核定獎金（分）", 0, 100_000_000_000),
     severanceMinor: integerValue(input, "severanceMinor", "資遣費（分）", 0, 100_000_000_000),
+    severanceCalculation: severanceInput(input),
     noticePayMinor: integerValue(input, "noticePayMinor", "預告工資（分）", 0, 100_000_000_000),
     calculationBasis: text(input, "calculationBasis", "結算覆核依據", 1000),
     deferredBonusNote: nullableText(input, "deferredBonusNote", "待補發項目", 1000) ?? "",
@@ -1830,6 +1841,12 @@ export const hr = new Hono<AppEnv>()
   .get("/employments/:id/offboarding", requirePermission("hr:employee:read"), requirePermission("hr:payroll:read"), requireOffboardingAdmin, async (c) => {
     const lastDay = c.req.query("lastDay");
     return c.json(await getHrOffboarding(c.get("db"), c.req.param("id"), lastDay === undefined ? undefined : date({ lastDay }, "lastDay")!));
+  })
+  .post("/employments/:id/offboarding/severance-estimate", requirePermission("hr:employee:read"), requirePermission("hr:payroll:read"), requireOffboardingAdmin, async (c) => {
+    const input = await body(c);
+    const reason = input.reason;
+    if (reason !== "resignation" && reason !== "severance" && reason !== "other") throw new HTTPException(400, { message: "離職原因不正確。" });
+    return c.json(await estimateHrSeverance(c.get("db"), c.req.param("id"), date(input, "lastDay")!, reason, severanceInput(input)));
   })
   .post("/employments/:id/offboarding", requirePermission("hr:employee:write"), requirePermission("admin:user:write"), requirePermission("hr:payroll:calculate"), requireOffboardingAdmin, async (c) => {
     const input = await body(c);

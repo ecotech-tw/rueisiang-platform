@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OffboardingPanel, OffboardingPlanDialog, type OffboardingDetail } from "./Offboarding.js";
 import type { Profile } from "./api.js";
+import type { HrSeveranceEstimate } from "@rueisiang/db/hr-severance-fields";
 
 vi.mock("../../shell/Toast.js", () => ({ useToast: () => ({ show: vi.fn() }) }));
 const profile: Profile = {
@@ -18,6 +19,13 @@ let container: HTMLDivElement;
 let client: QueryClient;
 let writes: Array<{ url: string; method: string; values: Record<string, unknown> }>;
 let saveResponse: () => Response;
+let severanceResponse: () => Response | Promise<Response>;
+const severanceEstimate: HrSeveranceEstimate = {
+  version: "tw-severance-v1", serviceStartOn: "2026-01-01", lastDay: "2026-04-15", regime: "new", newSystemStartOn: null, entitled: true,
+  averagePeriod: { start: "2026-01-01", endExclusive: "2026-04-15" }, wageMonths: [], monthlyAverageWageMinor: 4000000, averageWageFraction: { numeratorMinor: 4000000, denominator: 1 },
+  averageWageSource: "manual", averageWageBasis: "實際期間工資覆核表", oldService: { years: 0, months: 0, days: 0 }, newService: { years: 0, months: 3, days: 15 },
+  oldBaseTwelfths: 0, newBase720ths: 105, automaticMinor: 583400, formula: "月平均工資 × 新制 105/720", warnings: [],
+};
 const onClose = vi.fn();
 const onSaved = vi.fn();
 beforeEach(() => {
@@ -26,11 +34,13 @@ beforeEach(() => {
   detail = { departure: null, lastDay: "2026-04-15", suggestedAnnualLeaveMonthlyWageMinor: 3_600_000, checks: [], runs: [] };
   writes = [];
   saveResponse = () => Response.json({ id: "employment" });
+  severanceResponse = () => Response.json(severanceEstimate);
   onClose.mockClear(); onSaved.mockClear();
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (init?.method && init.method !== "GET") {
       writes.push({ url, method: init.method, values: JSON.parse(String(init.body)) });
+      if (url.endsWith("/severance-estimate")) return severanceResponse();
       return saveResponse();
     }
     if (url.includes("/offboarding")) return Response.json(detail);
@@ -59,6 +69,24 @@ function control(label: string) {
 async function setInput(label: string, value: string) {
   const input = control(label);
   await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value); input.dispatchEvent(new Event("input", { bubbles: true })); });
+}
+async function selectValue(label: string, optionText: string) {
+  const field = [...document.querySelectorAll<HTMLLabelElement>("label")].find((node) => node.querySelector("span")?.childNodes[0]?.textContent === label);
+  const trigger = field?.querySelector<HTMLButtonElement>("button");
+  expect(trigger, `找不到選單：${label}`).toBeTruthy();
+  await act(async () => trigger!.click());
+  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((node) => node.textContent?.startsWith(optionText));
+  expect(option, `找不到選項：${optionText}`).toBeTruthy();
+  await act(async () => option!.click());
+}
+async function prepareSeverance() {
+  await mountDialog();
+  await setInput("契約最後一天（含當天）", "2026-04-15");
+  await selectValue("離職原因", "資遣");
+  await setInput("HR 覆核月平均工資（選填）", "40000");
+  await setInput("平均工資覆核依據", "實際期間工資覆核表");
+  await setInput("離職說明／法定事由", "業務緊縮");
+  await setInput("結算覆核依據", "各項給付已核對");
 }
 async function submit() { await act(async () => document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))); }
 function button(text: string) { return [...document.querySelectorAll<HTMLButtonElement>("button")].find((item) => item.textContent === text)!; }
@@ -152,5 +180,69 @@ describe("離職作業互動", () => {
     await mountPanel({ employment: { ...profile.employments[0]!, archivedAt: "2026-04-16 00:00:00" } });
     expect(document.body.textContent).toContain("尚無正式離職結算資料");
     expect(document.body.textContent).toContain("帳號狀態仍須另外確認");
+  });
+
+  it("自動帶入資遣費，顯示年資、工資來源及算式；試算和停權是不同請求", async () => {
+    await prepareSeverance();
+    expect(control("資遣費").value).toBe("");
+    await act(async () => button("自動試算資遣費").click());
+    expect(control("資遣費").value).toBe("5834");
+    expect(control("資遣費").readOnly).toBe(true);
+    expect(document.body.textContent).toContain("0 年 3 月 15 日");
+    expect(document.body.textContent).toContain("月平均工資 × 新制 105/720");
+    expect(onSaved).not.toHaveBeenCalled();
+    await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    await submit();
+    expect(writes).toHaveLength(2);
+    expect(writes[1]!.values).toMatchObject({ severanceMinor: 583400, severanceCalculation: { mode: "auto", regime: "new", monthlyAverageWageMinor: 4000000, averageWageBasis: "實際期間工資覆核表" } });
+  });
+
+  it("手動調整保留原試算；原因必填，低於試算值有明確警告", async () => {
+    await prepareSeverance();
+    await act(async () => button("自動試算資遣費").click());
+    await selectValue("資遣費金額模式", "手動調整");
+    await setInput("資遣費", "5000");
+    await submit();
+    expect(writes).toHaveLength(1);
+    expect(document.body.textContent).toContain("請填寫資遣費手動調整原因");
+    expect(document.body.textContent).toContain("手動金額低於系統原試算");
+    expect(document.body.textContent).toContain("5,834");
+    await setInput("資遣費手動調整原因", "依外部覆核表調整，已核對法定最低給付");
+    await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    await submit();
+    expect(writes[1]!.values).toMatchObject({ severanceMinor: 500000, severanceCalculation: { mode: "manual", adjustmentReason: "依外部覆核表調整，已核對法定最低給付" } });
+  });
+
+  it("資料不足不呈現假零；可補平均工資或明確人工核定", async () => {
+    severanceResponse = () => Response.json({ ...severanceEstimate, monthlyAverageWageMinor: null, averageWageFraction: null, automaticMinor: null, averageWageSource: "payroll", warnings: ["薪資來源不完整，不以底薪或零元代替。"] });
+    await prepareSeverance();
+    await setInput("HR 覆核月平均工資（選填）", "");
+    await act(async () => button("自動試算資遣費").click());
+    expect(control("資遣費").value).toBe("");
+    expect(document.body.textContent).toContain("資料不足，尚無試算金額");
+    await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(button("確認離職並停用帳號").disabled).toBe(true);
+    await selectValue("資遣費金額模式", "手動調整");
+    await setInput("資遣費", "8000");
+    await setInput("資遣費手動調整原因", "已依外部法務核算表核定");
+    await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    await submit();
+    expect(writes[1]!.values).toMatchObject({ severanceMinor: 800000, severanceCalculation: { mode: "manual", monthlyAverageWageMinor: null } });
+  });
+
+  it("修改工資後忽略晚到的舊試算，不讓舊金額通過覆核", async () => {
+    let finish!: (response: Response) => void;
+    severanceResponse = () => new Promise<Response>((resolve) => { finish = resolve; });
+    await prepareSeverance();
+    await act(async () => button("自動試算資遣費").click());
+    expect(document.body.textContent).toContain("正在核對年資與薪資來源");
+    await setInput("HR 覆核月平均工資（選填）", "50000");
+    await act(async () => finish(Response.json(severanceEstimate)));
+    expect(control("資遣費").value).toBe("");
+    expect(button("確認離職並停用帳號").disabled).toBe(true);
+    expect(document.body.textContent).toContain("變更後，須重新試算");
+    await submit();
+    expect(writes).toHaveLength(1);
+    expect(onSaved).not.toHaveBeenCalled();
   });
 });

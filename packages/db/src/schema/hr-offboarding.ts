@@ -13,6 +13,7 @@ export const hrOffboardings = sqliteTable("hr_offboardings", {
   annualLeaveMonthlyWageMinor: integer("annual_leave_monthly_wage_minor").notNull(),
   bonusMinor: integer("bonus_minor").notNull().default(0),
   severanceMinor: integer("severance_minor").notNull().default(0),
+  severanceCalculationJson: text("severance_calculation_json"),
   noticePayMinor: integer("notice_pay_minor").notNull().default(0),
   calculationBasis: text("calculation_basis").notNull(),
   deferredBonusNote: text("deferred_bonus_note").notNull().default(""),
