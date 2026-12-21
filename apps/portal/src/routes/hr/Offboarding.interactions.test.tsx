@@ -176,10 +176,12 @@ describe("離職作業互動", () => {
     expect(button("登記實際付款")).toBeUndefined();
   });
 
-  it("離職後漏卡提供可操作的 HR 歷史補登，不必恢復帳號", async () => {
+  it("單次打卡只提醒不擋試算，仍可選擇 HR 歷史補登而不必恢復帳號", async () => {
     departure();
-    detail.checks = [{ key: "missing_punch", label: "當月只有單次打卡的日期", count: 1, blocking: true, href: "/hr/attendance-records" }];
+    detail.checks = [{ key: "missing_punch", label: "出勤紀錄待覆核（當月單日僅一次打卡）", count: 1, blocking: false, href: "/hr/attendance-records" }];
     await mountPanel();
+    expect(document.body.textContent).toContain("1 筆須覆核");
+    expect(button("試算最後薪資").disabled).toBe(false);
     await act(async () => button("HR 補登歷史打卡").click());
     expect(document.body.textContent).toContain("不需要恢復帳號");
     await setInput("補登日期", "2026-04-14");
@@ -187,6 +189,16 @@ describe("離職作業互動", () => {
     await setInput("代登核定原因", "核對門禁後補登");
     await submit();
     expect(writes[0]).toMatchObject({ url: "/api/hr/employments/employment/offboarding/clock-correction", values: { correctionDate: "2026-04-14", requestedTime: "18:00", requestedEventKind: "clock_out", reason: "核對門禁後補登" } });
+  });
+
+  it("單次打卡覆核提醒不鎖住已有薪資試算的確認結算", async () => {
+    departure();
+    detail.checks = [{ key: "missing_punch", label: "出勤紀錄待覆核（當月單日僅一次打卡）", count: 1, blocking: false, href: "/hr/attendance-records" }];
+    detail.runs = [{ runId: "run", status: "ready", netMinor: 1_800_000, closed: 0, withdrawn: 0 }];
+    await mountPanel();
+    expect(document.body.textContent).toContain("1 筆須覆核");
+    expect(button("確認本筆結算").disabled).toBe(false);
+    expect(button("HR 補登歷史打卡")).toBeTruthy();
   });
 
   it("舊流程封存者不偽裝為已辦妥離職", async () => {
