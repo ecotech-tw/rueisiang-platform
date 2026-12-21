@@ -129,7 +129,7 @@ export function OffboardingPlanDialog({ profile, employment, detail, onClose, on
         </FieldGrid>
       </section>
       <section className="grid gap-2 border-t border-soft-line pt-4" aria-labelledby="offboarding-checks"><h3 id="offboarding-checks" className="m-0">3. 結算前檢查</h3>
-        <p className="m-0 text-[13px] text-muted">待辦不影響立即停權；需處理後才能試算及確定發放。歷史補休、整日無打卡及前期未付款仍須人工覆核。</p>
+        <p className="m-0 text-[13px] text-muted">阻擋項目需處理後才能試算及確定發放，但不影響立即停權。單日一次打卡僅列為出勤覆核提醒，不直接阻擋結算；歷史補休、整日無打卡及前期未付款仍須人工覆核。</p>
         {checks.isPending ? <p role="status">正在檢查假勤與投保資料…</p> : checks.error ? <Alert tone="danger">{checks.error.message}</Alert> : checks.data ? <OffboardingChecks checks={checks.data.checks} /> : null}
         <label className="flex cursor-pointer items-start gap-3 rounded-field bg-brand/5 p-3 text-[13px]"><input className="mt-0.5 size-4 shrink-0 accent-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-secondary" type="checkbox" checked={reviewed} onChange={(event) => setReviewed(event.target.checked)} required /><span>我已確認法定給付事由、勞退新舊制年資與平均工資，並核對已知給付、特休適用與額度、補休、前期未付款、保費及稅款；尚未確定的款項已另外列明。確認離職後帳號立即停用，薪資仍需另行試算、覆核及付款。</span></label>
       </section>

@@ -236,10 +236,33 @@ describe("即時離職與最後薪資", () => {
     expect(run.employees[0]!.lines.find((line) => line.lineKey === "base_salary")?.amountMinor).toBe(1_800_000);
   });
 
+  it.each(["offboarding", "general"] as const)("單日僅一次打卡是覆核提醒，%s 入口仍可試算與核定且不改寫打卡", async (entry) => {
+    d1.sqlite.prepare("INSERT INTO hr_clock_events (id, employee_user_id, employment_id, idempotency_key, event_kind, occurred_at) VALUES ('single-punch', 'employee', ?, 'single-punch', 'clock_in', '2026-04-14 01:00:00')").run(employmentId);
+    await offboard();
+    const detail = await (await request(offboardPath())).json() as { checks: { key: string; label: string; count: number; blocking: boolean }[] };
+    expect(detail.checks.find((check) => check.key === "missing_punch")).toMatchObject({ label: "出勤紀錄待覆核（當月單日僅一次打卡）", count: 1, blocking: false });
+    const response = entry === "offboarding"
+      ? await request(`${offboardPath()}/calculate`, "POST", { payDate: "2026-04-15" })
+      : await request("/hr/payroll/calculate", "POST", { periodKey: "2026-04", employeeUserIds: ["employee"], workerIds: [] });
+    expect(response.status, await response.clone().text()).toBe(entry === "offboarding" ? 201 : 200);
+    const { run } = await response.json() as { run: HrPayrollRunResult };
+    expect(run.employees[0]!.missingPunchDays).toBe(1);
+    expect(run.employees[0]!.lines.find((line) => line.lineKey === "base_salary")?.amountMinor).toBe(1_800_000);
+    if (entry === "offboarding") await approve(run.runId);
+    else {
+      const approval = await request(`/hr/payroll/runs/${run.runId}/close`, "POST", {});
+      expect(approval.status, await approval.clone().text()).toBe(200);
+    }
+    expect(d1.sqlite.prepare("SELECT count(*) AS n FROM hr_payroll_closed_employees WHERE employment_id=?").get(employmentId)).toEqual({ n: 1 });
+    expect(d1.sqlite.prepare("SELECT count(*) AS n FROM hr_clock_events WHERE employment_id=?").get(employmentId)).toEqual({ n: 1 });
+    expect(d1.sqlite.prepare("SELECT status FROM users WHERE id='employee'").get()).toEqual({ status: "disabled" });
+  });
+
   it("離職後才發現單次漏卡，可由 HR 代登核定並完成結算，不能補登任職外日期", async () => {
     d1.sqlite.prepare("INSERT INTO hr_clock_events (id, employee_user_id, employment_id, idempotency_key, event_kind, occurred_at) VALUES ('clock-in', 'employee', ?, 'clock-in', 'clock_in', '2026-04-14 01:00:00')").run(employmentId);
     await offboard();
-    expect((await request(`${offboardPath()}/calculate`, "POST", { payDate: "2026-04-15" })).status).toBe(409);
+    const detail = await (await request(offboardPath())).json() as { checks: { key: string; count: number; blocking: boolean }[] };
+    expect(detail.checks.find((check) => check.key === "missing_punch")).toMatchObject({ count: 1, blocking: false });
     const correction = { correctionDate: "2026-04-14", requestedTime: "18:00", requestedEventKind: "clock_out", reason: "核對門禁紀錄後代登" };
     const saved = await request(`${offboardPath()}/clock-correction`, "POST", correction);
     expect(saved.status, await saved.clone().text()).toBe(201);
