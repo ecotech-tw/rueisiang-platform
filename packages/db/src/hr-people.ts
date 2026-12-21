@@ -53,7 +53,7 @@ async function write(db: Database, statement: SQL | SQL[], id: string, actor: Hr
     const messages: string[] = [];
     let cause: unknown = error;
     for (let depth = 0; depth < 5 && cause instanceof Error; depth += 1) { messages.push(cause.message); cause = cause.cause; }
-    if (messages.some((message) => /UNIQUE constraint failed|FOREIGN KEY constraint failed|CHECK constraint failed|attendance_monthly_rest_days_invalid|daily_leave_capacity_exceeded|monthly_leave_validation_failed|monthly_hourly_validation_failed|payroll_period_closed|payroll_period_not_ready|payroll_run_closed|payroll_run_snapshot_invalid|payroll_adjustment_amount_invalid|bonus_performance_idempotency_required|special_workday_source_server_determined|overtime_rate_server_determined|payroll_run_withdrawal_invalid|payroll_run_withdrawal_immutable|worker_account_identity_conflict|worker_account_identity_immutable|hr_clock_identity_mismatch/.test(message))) {
+    if (messages.some((message) => /UNIQUE constraint failed|FOREIGN KEY constraint failed|CHECK constraint failed|attendance_monthly_rest_days_invalid|daily_leave_capacity_exceeded|monthly_leave_validation_failed|monthly_hourly_validation_failed|payroll_period_closed|payroll_period_not_ready|payroll_run_closed|payroll_run_snapshot_invalid|payroll_adjustment_amount_invalid|bonus_performance_idempotency_required|special_workday_source_server_determined|overtime_rate_server_determined|payroll_run_withdrawal_invalid|payroll_run_withdrawal_immutable|worker_account_identity_conflict|worker_account_identity_immutable|hr_clock_identity_mismatch|offboarding_data_invalid/.test(message))) {
       throw new HrError(409, conflictMessage);
     }
     throw error;
@@ -315,7 +315,7 @@ export interface HrEmployeeDetailOptions {
 }
 
 async function employmentRows(db: Database, userId: string) {
-  return db.select({ employment: hrEmployments, attendanceMode: hrEmploymentAttendanceSettings.attendanceMode, monthlyRestDays: hrEmploymentAttendanceSettings.monthlyRestDays, serviceStartOn: hrEmploymentServicePeriods.serviceStartOn })
+  return db.select({ employment: hrEmployments, attendanceMode: hrEmploymentAttendanceSettings.attendanceMode, monthlyRestDays: hrEmploymentAttendanceSettings.monthlyRestDays, serviceStartOn: hrEmploymentServicePeriods.serviceStartOn, offboardedOn: sql<string | null>`(SELECT last_day FROM hr_offboardings WHERE employment_id=${hrEmployments.id})` })
     .from(hrEmployments).leftJoin(hrEmploymentAttendanceSettings, eq(hrEmploymentAttendanceSettings.employmentId, hrEmployments.id)).leftJoin(hrEmploymentServicePeriods, eq(hrEmploymentServicePeriods.employmentId, hrEmployments.id))
     .where(and(eq(hrEmployments.personKind, "employee"), eq(hrEmployments.employeeUserId, userId)))
     .orderBy(sql`${hrEmployments.archivedAt} IS NULL DESC`, desc(hrEmployments.archivedAt), desc(hrEmployments.updatedAt), desc(hrEmployments.id));
@@ -334,12 +334,13 @@ export async function getHrEmployee(db: Database, userId: string, options: HrEmp
   }).from(users).where(inJsonArray(users.id, supervisorIds)) : [];
   const supervisorNames = new Map(supervisorRows.map((supervisor) => [supervisor.id, supervisor.name]));
   const [account] = await db.select({ accountName: displayName, email: users.email, userStatus: users.status }).from(users).where(eq(users.id, userId)).limit(1);
-  const employments = rows.map(({ employment, attendanceMode, monthlyRestDays, serviceStartOn }) => ({
+  const employments = rows.map(({ employment, attendanceMode, monthlyRestDays, serviceStartOn, offboardedOn }) => ({
     ...employment,
     supervisorName: employment.supervisorUserId ? supervisorNames.get(employment.supervisorUserId) ?? null : null,
     attendanceMode: attendanceMode ?? "general" as const,
     monthlyRestDays,
     serviceStartOn,
+    offboardedOn,
   }));
   const assignments = options.includeScopeAssignments === false ? undefined : await db.select({
     id: hrEmployeeScopes.id, employmentId: hrEmployeeScopes.employmentId, scopeId: hrEmployeeScopes.scopeId,
@@ -540,6 +541,7 @@ export async function assignHrEmployee(db: Database, input: { userId: string; le
     .orderBy(sql`${hrEmployments.archivedAt} IS NULL DESC`, desc(hrEmployments.archivedAt), desc(hrEmployments.updatedAt), desc(hrEmployments.id))
     .limit(1);
   if (existing?.archivedAt === null) throw new HrError(409, "員工目前已在職，請改用編輯員工資料或出勤設定。 ");
+  if (existing && (await db.all(sql`SELECT employment_id FROM hr_offboardings WHERE employment_id=${existing.id}`)).length) throw new HrError(409, "此任職已有正式離職結算，不能沿用原任職恢復，以免改寫歷史計薪區間。 ");
   if (existing && input.revision === undefined) throw new HrError(409, "恢復在職或修改既有員工需要 revision，請重新整理後再試。");
   const employmentId = existing?.id ?? crypto.randomUUID();
   const nextAttendanceMode = input.attendanceMode ?? existing?.attendanceMode ?? "general";
@@ -557,7 +559,7 @@ export async function assignHrEmployee(db: Database, input: { userId: string; le
     RETURNING employment_id AS id`;
   const mutations: SQL[] = existing
     ? [sql`UPDATE hr_employments SET employee_number=${input.employeeNumber}, legal_name=${legalName}, position=${input.position}, archived_at=NULL, revision=revision+1, updated_at=CURRENT_TIMESTAMP
-        WHERE id=${employmentId} AND archived_at IS NOT NULL${revisionGuard} RETURNING id`, attendanceSettings, servicePeriod]
+        WHERE id=${employmentId} AND archived_at IS NOT NULL${revisionGuard} AND NOT EXISTS (SELECT 1 FROM hr_offboardings WHERE employment_id=${employmentId}) RETURNING id`, attendanceSettings, servicePeriod]
     : [sql`INSERT INTO hr_employments (id, employee_user_id, employee_number, legal_name, position)
         SELECT ${employmentId}, id, ${input.employeeNumber}, ${legalName}, ${input.position} FROM users
         WHERE id=${input.userId} AND status IN ('active', 'invited')

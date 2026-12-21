@@ -77,7 +77,7 @@ function estimateRateLabel(estimate: InsuranceContributionEstimate | undefined, 
  * 生效日只提供預設值，儲存時仍以表單目前的值為準：初次加保沿用服務年資起算日，
  * 既有版本先帶入目前生效日，建立新版本前可改成新的日期；撤回後沿用被撤回版本的生效日，才能直接建立修正版。
  */
-export function InsuranceEditor({ employment, existing, insuranceVersions, defaultSalary, defaultDependentCount, onClose }: { employment: Employment; existing: boolean; insuranceVersions: InsuranceVersion[]; defaultSalary?: number; defaultDependentCount?: number; onClose: () => void }) {
+export function InsuranceEditor({ employment, existing, insuranceVersions, defaultSalary, defaultDependentCount, withdrawOn, onClose }: { employment: Employment; existing: boolean; insuranceVersions: InsuranceVersion[]; defaultSalary?: number; defaultDependentCount?: number; withdrawOn?: string; onClose: () => void }) {
   const latestInsuranceVersions = SCHEMES.map((scheme) => latestVersion(insuranceVersions, scheme)).filter((version): version is InsuranceVersion => Boolean(version));
   const activeInsuranceVersions = insuranceVersions.filter((version) => !version.voidedAt);
   const allVoided = insuranceVersions.length > 0 && activeInsuranceVersions.length === 0;
@@ -86,15 +86,15 @@ export function InsuranceEditor({ employment, existing, insuranceVersions, defau
   const latestVoidedVersion = latestInsuranceVersions.filter((version) => version.voidedAt).sort((left, right) => right.versionNumber - left.versionNumber || right.validFrom.localeCompare(left.validFrom))[0];
   const isCorrection = allVoided || Boolean(latestVoidedVersion);
   const currentVersionValidFrom = currentInsuranceVersionDate(insuranceVersions);
-  const initialValidFrom = allVoided
+  const initialValidFrom = withdrawOn ?? (allVoided
     ? firstInsuranceVersion?.validFrom ?? taipeiToday()
-    : latestVoidedVersion?.validFrom ?? (!existing ? employment.serviceStartOn ?? taipeiToday() : currentVersionValidFrom ?? taipeiToday());
+    : latestVoidedVersion?.validFrom ?? (!existing ? employment.serviceStartOn ?? taipeiToday() : currentVersionValidFrom ?? taipeiToday()));
   const validFromLabel = !existing ? "生效日" : isCorrection ? "修正版生效日" : "新版本生效日";
   const validFromHint = existing && !isCorrection ? "目前版本生效日已帶入；建立新版本請選擇新的日期。若要以原日期修正，請先撤回最新版本。" : undefined;
   const currentYear = taipeiToday().slice(0, 4);
   const [bracketSelections, setBracketSelections] = useState<Record<InsuranceScheme, string>>(() => ({
-    labor: latestVersion(insuranceVersions, "labor")?.status === "withdrawn" ? WITHDRAWN_BRACKET : AUTO_BRACKET,
-    health: latestVersion(insuranceVersions, "health")?.status === "withdrawn" ? WITHDRAWN_BRACKET : AUTO_BRACKET,
+    labor: withdrawOn || latestVersion(insuranceVersions, "labor")?.status === "withdrawn" ? WITHDRAWN_BRACKET : AUTO_BRACKET,
+    health: withdrawOn || latestVersion(insuranceVersions, "health")?.status === "withdrawn" ? WITHDRAWN_BRACKET : AUTO_BRACKET,
   }));
   const statuses = useMemo<Record<InsuranceScheme, InsuranceVersion["status"]>>(() => ({
     labor: bracketSelections.labor === WITHDRAWN_BRACKET ? "withdrawn" : "enrolled",

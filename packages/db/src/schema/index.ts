@@ -23,6 +23,7 @@ export {
 export * from "./crm.js";
 export * from "./cyberbiz-order-restocks.js";
 export * from "./hr-people.js";
+export * from "./hr-offboarding.js";
 export * from "./hr-attendance.js";
 export * from "./hr-rfid.js";
 export * from "./hr-requests.js";

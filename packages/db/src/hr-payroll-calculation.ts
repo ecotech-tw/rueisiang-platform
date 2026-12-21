@@ -1,6 +1,8 @@
 import { and, asc, count, desc, eq, like, or, sql, type SQL } from "drizzle-orm";
 import type { Database } from "./client.js";
 import { parseDbTimestamp } from "./db-timestamp.js";
+import { assertHrOffboardingsReady, assertHrOffboardingPaymentNotRecorded, offboardingNextDay } from "./hr-offboarding.js";
+import { hrOffboardings } from "./schema/hr-offboarding.js";
 import { inJsonArray, jsonArrayValues } from "./sql-lists.js";
 import { activityRow } from "./activity.js";
 import { buildHrAnnualLeaveSettlementMutations, buildHrAnnualLeaveSettlementReversalMutations, ensureHrAnnualLeaveEntitlements, listHrAnnualLeaveSettlementCandidates } from "./hr-annual-leave.js";
@@ -98,7 +100,17 @@ function payrollFormulaTotal(parts: PayrollCalculationPart[], totalMinor: number
 const PAYROLL_DEMO_WARNING = "本版未計算勞健保扣款：員工尚未建立有效的加保版本。";
 const PAYROLL_RUN_NAME_MAX_LENGTH = 20;
 const PAYROLL_RUN_NAME_ELLIPSIS = "...";
-const PAYROLL_ENGINE_VERSION = "hr-payroll-demo-v10";
+const PAYROLL_ENGINE_VERSION = "hr-payroll-demo-v12";
+const offboardingLastDay = sql<string | null>`(SELECT last_day FROM hr_offboardings WHERE employment_id=${hrEmployments.id})`;
+const offboardingSourceFields = {
+  employmentId: hrOffboardings.employmentId, lastDay: hrOffboardings.lastDay, reason: hrOffboardings.reason,
+  annualLeaveMonthlyWageMinor: hrOffboardings.annualLeaveMonthlyWageMinor, bonusMinor: hrOffboardings.bonusMinor,
+  severanceMinor: hrOffboardings.severanceMinor, severanceCalculationJson: hrOffboardings.severanceCalculationJson, noticePayMinor: hrOffboardings.noticePayMinor,
+  calculationBasis: hrOffboardings.calculationBasis, deferredBonusNote: hrOffboardings.deferredBonusNote, deferredBonusDueOn: hrOffboardings.deferredBonusDueOn,
+};
+function payrollEligibleEmployment(period: { start: string; end: string }) {
+  return sql`((${hrEmployments.archivedAt} IS NULL AND ${hrEmployableUser}) OR (${offboardingLastDay} >= ${period.start}))`;
+}
 const displayName = hrEmployeeName;
 
 function shortenPayrollRunName(value: string): string {
@@ -746,9 +758,46 @@ function payrollSnapshotsMatch(currentValue: string, savedValue: string) {
   }
 }
 
+/** 逐筆核定會消耗同批特休；只抵銷本批已核定 claim 的精確結清異動，其他來源仍完整比對。 */
+async function snapshotBeforeOwnAnnualSettlements(db: Database, runId: string, currentValue: string, savedValue: string): Promise<string> {
+  const rows = await db.select({ explanationJson: hrPayslipLines.explanationJson }).from(hrPayslipLines)
+    .innerJoin(hrPayslips, eq(hrPayslips.id, hrPayslipLines.payslipId))
+    .innerJoin(hrPayrollClosedEmployees, and(eq(hrPayrollClosedEmployees.payrollRunId, runId), eq(hrPayrollClosedEmployees.employmentId, hrPayslips.employmentId)))
+    .where(and(eq(hrPayslips.payrollRunId, runId), eq(hrPayslipLines.lineKey, "annual_leave_settlement")));
+  if (!rows.length) return currentValue;
+  try {
+    type AnnualSnapshot = { annualLeaveEntitlements: Array<typeof hrAnnualLeaveEntitlements.$inferSelect>; annualLeaveLedger: Array<typeof hrAnnualLeaveLedger.$inferSelect> };
+    const current = JSON.parse(currentValue) as AnnualSnapshot;
+    const saved = JSON.parse(savedValue) as AnnualSnapshot;
+    if (!Array.isArray(current.annualLeaveEntitlements) || !Array.isArray(saved.annualLeaveEntitlements) || !Array.isArray(current.annualLeaveLedger) || !Array.isArray(saved.annualLeaveLedger)) return currentValue;
+    for (const row of rows) {
+      const explanation = JSON.parse(row.explanationJson) as { settlementItems?: Array<{ entitlementId: string; sourceKey: string; unusedHalfHours: number }> };
+      if (!Array.isArray(explanation.settlementItems)) continue;
+      for (const item of explanation.settlementItems) {
+        if (!item || typeof item.entitlementId !== "string" || typeof item.sourceKey !== "string" || !Number.isSafeInteger(item.unusedHalfHours) || item.unusedHalfHours < 0) continue;
+        const original = saved.annualLeaveEntitlements.find((entitlement) => entitlement.id === item.entitlementId);
+        const settled = current.annualLeaveEntitlements.find((entitlement) => entitlement.id === item.entitlementId);
+        if (!original || original.status !== "open" || original.settledAt !== null || !settled || settled.status !== "settled" || settled.settledAt === null) continue;
+        const originalBalance = saved.annualLeaveLedger.filter((entry) => entry.entitlementId === item.entitlementId).reduce((sum, entry) => sum + entry.deltaHalfHours, 0);
+        if (originalBalance !== item.unusedHalfHours || saved.annualLeaveLedger.some((entry) => entry.sourceKey === item.sourceKey)) continue;
+        if (item.unusedHalfHours > 0) {
+          const ownSettlement = current.annualLeaveLedger.find((entry) => entry.sourceKey === item.sourceKey && entry.entitlementId === item.entitlementId && entry.entryKind === "settlement" && entry.deltaHalfHours === -item.unusedHalfHours && entry.leaveRequestId === null);
+          if (!ownSettlement) continue;
+          current.annualLeaveLedger = current.annualLeaveLedger.filter((entry) => entry.id !== ownSettlement.id);
+        }
+        settled.status = original.status;
+        settled.settledAt = original.settledAt;
+      }
+    }
+    return JSON.stringify(current);
+  } catch {
+    return currentValue;
+  }
+}
+
 // 與 hrEmployableUser 的資格一致；快照合池判定與實際分配共用，受邀員工不能只漏在其中一邊。
-function eligibleScheduleEmploymentIds(states: readonly { employmentId: string; archivedAt: string | null; userStatus: string }[]) {
-  return new Set(states.filter((row) => !row.archivedAt && (row.userStatus === "active" || row.userStatus === "invited")).map((row) => row.employmentId));
+function eligibleScheduleEmploymentIds(states: readonly { employmentId: string; archivedAt: string | null; userStatus: string; lastDay?: string | null }[]) {
+  return new Set(states.filter((row) => row.lastDay || !row.archivedAt && (row.userStatus === "active" || row.userStatus === "invited")).map((row) => row.employmentId));
 }
 
 interface PayrollSourceSnapshotInput {
@@ -829,6 +878,7 @@ async function getPayrollSourceSnapshot(db: Database, input: PayrollSourceSnapsh
       id: hrEmployments.id,
       employeeUserId: hrEmployments.employeeUserId,
       serviceStartOn: hrEmploymentServicePeriods.serviceStartOn,
+      lastDay: offboardingLastDay,
     }).from(hrEmployments).leftJoin(hrEmploymentServicePeriods, eq(hrEmploymentServicePeriods.employmentId, hrEmployments.id)).where(employmentFilter),
     db.select({ userId: hrEmployments.employeeUserId, employeeNumber: hrEmployments.employeeNumber, supervisorUserId: hrEmployments.supervisorUserId, revision: hrEmployments.revision, updatedAt: hrEmployments.updatedAt }).from(hrEmployments).where(sql`${hrEmployments.id} IN (${employmentValues})`),
     db.select({ id: users.id, email: users.email, googleName: users.googleName, displayName: users.displayName, status: users.status, updatedAt: users.updatedAt }).from(users).where(sql`${users.id} IN (SELECT employee_user_id FROM hr_employments WHERE id IN (${employmentValues}))`),
@@ -847,7 +897,7 @@ async function getPayrollSourceSnapshot(db: Database, input: PayrollSourceSnapsh
     db.select().from(hrOvertimeRequests).where(and(eq(hrOvertimeRequests.status, "approved"), inJsonArray(hrOvertimeRequests.employmentId, employmentIds), sql`(${hrOvertimeRequests.requestedStart} < ${periodEndUtc} AND ${hrOvertimeRequests.requestedEnd} > ${periodStartUtc}) OR (${hrOvertimeRequests.actualStart} IS NOT NULL AND ${hrOvertimeRequests.actualStart} < ${periodEndUtc} AND ${hrOvertimeRequests.actualEnd} > ${periodStartUtc})`)),
     db.select().from(hrWorkerOvertimeRequests).where(and(eq(hrWorkerOvertimeRequests.status, "approved"), inJsonArray(hrWorkerOvertimeRequests.workerId, workerIds), sql`(${hrWorkerOvertimeRequests.requestedStart} < ${periodEndUtc} AND ${hrWorkerOvertimeRequests.requestedEnd} > ${periodStartUtc}) OR (${hrWorkerOvertimeRequests.actualStart} IS NOT NULL AND ${hrWorkerOvertimeRequests.actualStart} < ${periodEndUtc} AND ${hrWorkerOvertimeRequests.actualEnd} > ${periodStartUtc})`)),
     db.select().from(hrClockEvents).where(and(inJsonArray(hrClockEvents.employmentId, employmentIds), sql`${hrClockEvents.occurredAt} >= ${periodStartUtc}`, sql`${hrClockEvents.occurredAt} < ${periodEndUtc}`)),
-    db.select({ employmentId: hrEmployments.id, archivedAt: hrEmployments.archivedAt, userStatus: users.status }).from(hrEmployments)
+    db.select({ employmentId: hrEmployments.id, archivedAt: hrEmployments.archivedAt, userStatus: users.status, lastDay: offboardingLastDay }).from(hrEmployments)
       .innerJoin(users, eq(users.id, hrEmployments.employeeUserId)).where(inJsonArray(hrEmployments.id, allocationEmploymentIds.length ? allocationEmploymentIds : ["__none__"])),
     db.select().from(hrClockEvents).where(and(inJsonArray(hrClockEvents.employmentId, allocationEmploymentIds.length ? allocationEmploymentIds : ["__none__"]), sql`${hrClockEvents.occurredAt} >= ${periodStartUtc}`, sql`${hrClockEvents.occurredAt} < ${periodEndUtc}`)),
     db.select().from(hrScheduleVersions).where(and(latestPublishedSchedule, selectedScheduleVersions)),
@@ -881,7 +931,8 @@ async function getPayrollSourceSnapshot(db: Database, input: PayrollSourceSnapsh
   ]);
   // 只有已拆池的來源才要求新版合池標記，避免舊引擎超付結果直接結帳；未拆池的舊批次仍保留相容性。
   const activeAllocationEmploymentIds = eligibleScheduleEmploymentIds(allocationEmploymentStates);
-  const allocationEntries = [...scheduleEntries.filter(({ entry }) => activeAllocationEmploymentIds.has(entry.employmentId)), ...workerScheduleEntries].map(({ entry }) => entry);
+  const lastDayByEmployment = new Map(allocationEmploymentStates.map((row) => [row.employmentId, row.lastDay]));
+  const allocationEntries = [...scheduleEntries.filter(({ entry }) => activeAllocationEmploymentIds.has(entry.employmentId) && (!lastDayByEmployment.get(entry.employmentId) || entry.workDate <= lastDayByEmployment.get(entry.employmentId)!)), ...workerScheduleEntries].map(({ entry }) => entry);
   const allocationShiftVersions = allocationEntries.length ? await db.select({ id: hrShiftVersions.id, templateId: hrShiftVersions.shiftTemplateId }).from(hrShiftVersions).where(inJsonArray(hrShiftVersions.id, [...new Set(allocationEntries.map((entry) => entry.shiftVersionId))])) : [];
   const allocationTemplates = new Map(allocationShiftVersions.map((shift) => [shift.id, shift.templateId]));
   const savedGroupsByShift = new Map<string, Set<string>>();
@@ -899,8 +950,10 @@ async function getPayrollSourceSnapshot(db: Database, input: PayrollSourceSnapsh
     id,
     days: [...days].map(([workDate, value]) => ({ workDate, ...value })).sort((left, right) => left.workDate.localeCompare(right.workDate)),
   })).sort((left, right) => left.id.localeCompare(right.id));
+  const offboardings = await db.select(offboardingSourceFields).from(hrOffboardings).where(inJsonArray(hrOffboardings.employmentId, employmentIds));
   return stableJson({
     periodKey: input.period.periodKey,
+    ...(offboardings.length ? { offboardings } : {}),
     ...(requiresTemplateGrouping ? { scheduleAllocationGrouping: "template-v2", allocationWorkerStates: allocationWorkerRows } : {}),
     employments, employeeProfiles, accountProfiles, attendanceSettings, compensations, compensationItems, insurance, insuranceRules, leaves: periodLeaves,
     ...(elapsedLeaveBreakdowns.length ? { elapsedLeaveBreakdowns } : {}),
@@ -1257,13 +1310,14 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
   const excludedEmployeeUserIds = new Set(candidateExclusions.employeeUserIds);
   const excludedWorkerIds = new Set(candidateExclusions.workerIds);
 
-  const payrollEmploymentStatus = input.employeeUserIds === undefined ? sql`${hrEmployments.archivedAt} IS NULL` : sql`1=1`;
+  const payrollEmploymentStatus = input.employeeUserIds === undefined ? payrollEligibleEmployment(period) : sql`1=1`;
   const employeeRows = await db.select({
     employmentId: hrEmployments.id,
     employeeUserId: sql<string>`${hrEmployments.employeeUserId}`.as("payroll_employee_user_id"),
     employeeNumber: hrEmployments.employeeNumber,
     employeeName: displayName,
     serviceStartOn: hrEmploymentServicePeriods.serviceStartOn,
+    lastDay: offboardingLastDay,
     attendanceMode: sql<string>`coalesce((SELECT attendance_mode FROM hr_employment_attendance_settings WHERE employment_id = ${hrEmployments.id}), 'general')`,
     monthlyRestDays: sql<number | null>`(SELECT monthly_rest_days FROM hr_employment_attendance_settings WHERE employment_id = ${hrEmployments.id})`,
     employeeRevision: hrEmployments.revision,
@@ -1271,7 +1325,7 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
   }).from(hrEmployments)
     .innerJoin(users, eq(users.id, hrEmployments.employeeUserId))
     .leftJoin(hrEmploymentServicePeriods, eq(hrEmploymentServicePeriods.employmentId, hrEmployments.id))
-    .where(and(payrollEmploymentStatus, hrEmployableUser));
+    .where(and(payrollEmploymentStatus, or(hrEmployableUser, sql`${offboardingLastDay} >= ${period.start}`)));
   const selectedEmployees = employeeRows.filter((row) => employeeSelected(row, input)
     && (input.employeeUserIds !== undefined || (!candidateExclusions.allEmployees && !excludedEmployeeUserIds.has(row.employeeUserId))));
   const employees = selectedEmployees.filter((employee) => employmentDaysForPeriod(employee, period).length > 0);
@@ -1280,6 +1334,9 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
     const employeeDetails = employeesWithoutPeriod.map((employee) => `${employee.employeeName}（服務年資起算日：${employee.serviceStartOn ?? "未設定"}）`).join("、");
     throw new HrError(400, `以下員工在 ${period.periodKey} 沒有在職區間，無法計算薪資：${employeeDetails}。請至員工管理確認服務年資起算日。`);
   }
+  await assertHrOffboardingsReady(db, employees.map((employee) => employee.employmentId), period.periodKey);
+  const departures = await db.select(offboardingSourceFields).from(hrOffboardings).where(inJsonArray(hrOffboardings.employmentId, employees.map((employee) => employee.employmentId)));
+  const departureById = new Map(departures.filter((row) => row.lastDay.slice(0, 7) === period.periodKey).map((row) => [row.employmentId, row]));
   await ensureHrAnnualLeaveEntitlements(db, { asOfDate: period.end, createdBy: actor.id });
   const annualLeaveSettlements = await listHrAnnualLeaveSettlementCandidates(db, { asOfDate: period.end, periodStart: period.start, employmentIds: employees.map((employee) => employee.employmentId) });
   // 支援人員沒有平台帳號；薪資資格來自已發布班表、特殊上班日或已核准付薪加班，不套用獎金 policy。
@@ -1444,6 +1501,11 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
     employmentIds: employees.map((employee) => employee.employmentId),
     workerIds: selectedWorkerIds,
   });
+  const readState = JSON.parse(sourceSnapshotBeforeCalculation) as { offboardings?: typeof departures; employments: Array<{ id: string; serviceStartOn: string | null; lastDay: string | null }> };
+  if (stableJson(departures) !== stableJson(readState.offboardings ?? []) || employees.some((employee) => {
+    const saved = readState.employments.find((row) => row.id === employee.employmentId);
+    return !saved || saved.lastDay !== employee.lastDay || saved.serviceStartOn !== employee.serviceStartOn;
+  })) throw new HrError(409, "任職或離職結算來源在試算期間變更，請重新試算。 ");
   const previous = previousPeriod(period);
   /*
    * 獎金的兩個輸入：政策涵蓋的店在來源月份的每日出金，以及成員的已發布排班。
@@ -1490,13 +1552,14 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
   const clockedEmployeeDates = new Set(clocks.filter((row) => row.employmentId).map((row) => `${row.employmentId}:${taipeiDateFromUtcWallClock(row.occurredAt)}`));
   // 分配資格直接採第一份來源快照，避免 preparing 回呼後把舊資格／封存狀態算進新快照的結果。
   const allocationSnapshot = JSON.parse(sourceSnapshotBeforeCalculation) as {
-    allocationEmploymentStates: Array<{ employmentId: string; archivedAt: string | null; userStatus: string }>;
+    allocationEmploymentStates: Array<{ employmentId: string; archivedAt: string | null; userStatus: string; lastDay?: string | null }>;
     allocationWorkerStates?: Array<{ workerId: string; archivedAt: string | null }>;
   };
   const activeEmploymentIds = eligibleScheduleEmploymentIds(allocationSnapshot.allocationEmploymentStates);
+  const allocationLastDays = new Map(allocationSnapshot.allocationEmploymentStates.map((row) => [row.employmentId, row.lastDay]));
   const workerArchiveById = new Map((allocationSnapshot.allocationWorkerStates ?? []).map((row) => [row.workerId, row.archivedAt]));
   const allocationRows: SchedulePayrollRow[] = [
-    ...scheduledEmployeeRows.filter((row) => activeEmploymentIds.has(row.employmentId)).map((row) => ({ ...row, archivedAt: null, personKind: "employee" as const, personId: row.employmentId })),
+    ...scheduledEmployeeRows.filter((row) => activeEmploymentIds.has(row.employmentId) && (!allocationLastDays.get(row.employmentId) || row.workDate <= allocationLastDays.get(row.employmentId)!)).map((row) => ({ ...row, archivedAt: null, personKind: "employee" as const, personId: row.employmentId })),
     ...workerRowsAll.map((row) => ({ ...row, archivedAt: workerArchiveById.has(row.workerId) ? workerArchiveById.get(row.workerId)! : row.archivedAt, personKind: "worker" as const, personId: row.workerId })),
   ];
   const rowsByScheduleGroup = new Map<string, SchedulePayrollRow[]>();
@@ -2216,11 +2279,11 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
         amountMinor: settlement.amountMinor,
       }));
     const annualLeaveSettlementMinor = annualLeaveSettlementParts.reduce((sum, part) => sum + part.amountMinor, 0);
-    if (annualLeaveSettlementParts.length > 0) lines.push({ lineKey: "annual_leave_settlement", direction: "earning", amountMinor: annualLeaveSettlementMinor, explanation: {
-      rule: "未休特休折現：當期月薪 ÷ 30",
+    if (employeeAnnualLeaveSettlements.length > 0) lines.push({ lineKey: "annual_leave_settlement", direction: "earning", amountMinor: annualLeaveSettlementMinor, explanation: {
+      rule: "未休特休折現：各期月工資 ÷ 30；離職當期採 HR 覆核的正常工時工資",
       basis: "current_monthly_salary_div_30",
       monthlyDivisorDays: 30,
-      settlementItems: employeeAnnualLeaveSettlements.filter((settlement) => settlement.unusedHalfHours > 0).map((settlement) => ({
+      settlementItems: employeeAnnualLeaveSettlements.map((settlement) => ({
         entitlementId: settlement.entitlementId, periodStart: settlement.periodStart, periodEnd: settlement.periodEnd,
         settlementDate: settlement.settlementDate, settlementReason: settlement.settlementReason,
         unusedHalfHours: settlement.unusedHalfHours, dailyMinutes: settlement.dailyMinutes,
@@ -2228,7 +2291,7 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
         amountMinor: settlement.amountMinor, sourceKey: settlement.sourceKey,
       })),
       calculationParts: annualLeaveSettlementParts,
-      formulaDetail: payrollFormulaTotal(annualLeaveSettlementParts, annualLeaveSettlementMinor),
+      formulaDetail: annualLeaveSettlementParts.length ? payrollFormulaTotal(annualLeaveSettlementParts, annualLeaveSettlementMinor) : "各期特休餘額為 0，結清期別但不產生折現工資。",
     } });
     if (specialAdjustmentMinor !== 0) lines.push({ lineKey: "special_workday", direction: specialAdjustmentMinor > 0 ? "earning" : "deduction", amountMinor: Math.abs(specialAdjustmentMinor), explanation: {
       rule: "特殊上班日差額：特殊日應發薪資 − 原本薪資", ruleNames: specialRuleNames, assignmentIds: specialAssignments.map((item) => item.id),
@@ -2249,7 +2312,8 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
     }
 
     let bonusLineNumber = 0;
-    for (const assignment of bonusAssignments.filter((item) => item.member.employmentId === employee.employmentId)) {
+    const departure = departureById.get(employee.employmentId);
+    for (const assignment of bonusAssignments.filter((item) => !departure && item.member.employmentId === employee.employmentId)) {
       const bonus = calculateAssignedBonus(assignment, period, payouts, bonusScheduledDays, membersByVersion.get(assignment.version.id) ?? []);
       const monthLabel = assignment.version.performancePeriod === "previous_month" ? "前月" : "當月";
       /*
@@ -2293,6 +2357,21 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
       }
     }
 
+    if (departure) {
+      for (const [lineKey, itemName, amountMinor] of [
+        ["offboarding_bonus", "離職核定獎金", departure.bonusMinor],
+        ["severance_pay", "資遣費", departure.severanceMinor],
+        ["notice_pay", "預告工資（HR 覆核）", departure.noticePayMinor],
+      ] as const) {
+        if (amountMinor > 0) {
+          const severance = lineKey === "severance_pay" && departure.severanceCalculationJson ? JSON.parse(departure.severanceCalculationJson) as { formula: string; automaticMinor: number | null; adjustmentReason: string } : null;
+          const formulaDetail = severance ? `${severance.formula} 原試算 ${severance.automaticMinor === null ? "資料不足" : payrollFormulaMoney(severance.automaticMinor)}；HR 核定 ${payrollFormulaMoney(amountMinor)}${severance.adjustmentReason ? `；調整原因：${severance.adjustmentReason}` : ""}；${departure.calculationBasis}` : `HR 核定 ${payrollFormulaMoney(amountMinor)}；${departure.calculationBasis}`;
+          lines.push({ lineKey, direction: "earning", amountMinor, explanation: { itemName, lastDay: departure.lastDay, formulaDetail, calculationBasis: departure.calculationBasis, ...(severance ? { severanceCalculation: severance } : {}) } });
+        }
+      }
+      calculationWarnings.add(`${employee.employeeName}：離職月份績效改採 HR 核定獎金，不再疊加系統業績獎金；固定敘薪項目仍依原規則計算。請覆核補休折現、前期未付款及稅款加扣項。`);
+      if (departure.deferredBonusNote) calculationWarnings.add(`${employee.employeeName} 尚有待補發：${departure.deferredBonusNote}（預計 ${departure.deferredBonusDueOn} 核算）；本次未包含此未知金額，不代表全部付清。`);
+    }
     const adjustmentRows = payrollAdjustments.get(employee.employmentId) ?? [];
     adjustmentRows.forEach(({ adjustment, item }, index) => {
       const amount = Math.abs(item.amountMinor);
@@ -2670,8 +2749,8 @@ export async function listHrPayrollWorkerCandidates(db: Database, periodKey: str
   return [...candidates.values()].sort((left, right) => left.displayName.localeCompare(right.displayName) || left.id.localeCompare(right.id));
 }
 
-function employmentDaysForPeriod(employee: { serviceStartOn: string | null }, period: { start: string; end: string }): string[] {
-  return overlapDays(period.start, period.end, employee.serviceStartOn ?? period.start, null);
+function employmentDaysForPeriod(employee: { serviceStartOn: string | null; lastDay?: string | null }, period: { start: string; end: string }): string[] {
+  return overlapDays(period.start, period.end, employee.serviceStartOn ?? period.start, employee.lastDay ? offboardingNextDay(employee.lastDay) : null);
 }
 
 function allocateMonthlyProrationDays<T extends { id: string }>(
@@ -3398,6 +3477,7 @@ export async function getHrPayrollRecordDetail(db: Database, input: HrPayrollRec
 }
 
 export async function deleteHrPayrollRecord(db: Database, reference: HrPayrollRecordReference, actor: HrActor) {
+  if (reference.personKind === "employee") await assertHrOffboardingPaymentNotRecorded(db, reference.runId, reference.personId);
   const target = await findPayrollRecordRun(db, reference);
   const withdrawn = await db.select({ personId: hrPayrollRecordWithdrawals.personId, reason: hrPayrollRecordWithdrawals.reason }).from(hrPayrollRecordWithdrawals).where(and(
     eq(hrPayrollRecordWithdrawals.payrollRunId, reference.runId), eq(hrPayrollRecordWithdrawals.personKind, reference.personKind), eq(hrPayrollRecordWithdrawals.personId, reference.personId),
@@ -3489,8 +3569,10 @@ export async function approveHrPayrollRecords(db: Database, references: HrPayrol
     const workerIds = allReferences.filter((reference) => reference.personKind === "worker").map((reference) => reference.personId);
     const [runRow] = await db.select({ sourceSnapshotJson: hrPayrollRuns.sourceSnapshotJson, payrollPeriodId: hrPayrollRuns.payrollPeriodId, expectedCount: hrPayrollRuns.expectedCount, completedCount: hrPayrollRuns.completedCount, calculationInputJson: hrPayrollRuns.calculationInputJson }).from(hrPayrollRuns).where(eq(hrPayrollRuns.id, runId)).limit(1);
     if (!runRow?.sourceSnapshotJson || runRow.sourceSnapshotJson === "{}") throw new HrError(409, "此薪資試算沒有來源快照，請重新試算後再確定發放。 ");
+    await assertHrOffboardingsReady(db, employeeIds, period.periodKey);
     const currentSnapshot = await getPayrollSourceSnapshot(db, { period, employmentIds: employeeIds, workerIds });
-    if (!payrollSnapshotsMatch(currentSnapshot, runRow.sourceSnapshotJson)) throw new HrError(409, "薪資試算來源已變更，請重新試算後再確定發放。 ");
+    const comparableSnapshot = await snapshotBeforeOwnAnnualSettlements(db, runId, currentSnapshot, runRow.sourceSnapshotJson);
+    if (!payrollSnapshotsMatch(comparableSnapshot, runRow.sourceSnapshotJson)) throw new HrError(409, "薪資試算來源已變更，請重新試算後再確定發放。 ");
     const annualLeaveSettlements = await listHrAnnualLeaveSettlementCandidates(db, { asOfDate: period.end, periodStart: period.start, employmentIds: group.references.filter((reference) => reference.personKind === "employee").map((reference) => reference.personId) });
     mutations.push(...buildHrAnnualLeaveSettlementMutations(annualLeaveSettlements, actor));
     for (const reference of group.references) {
@@ -3532,7 +3614,8 @@ export async function approveHrPayrollRecords(db: Database, references: HrPayrol
         AND NOT EXISTS (
           SELECT 1 FROM hr_employments AS employment
           INNER JOIN users AS account ON account.id=employment.employee_user_id
-          WHERE account.status IN ('active', 'invited') AND employment.archived_at IS NULL
+          WHERE ((account.status IN ('active', 'invited') AND employment.archived_at IS NULL)
+            OR EXISTS (SELECT 1 FROM hr_offboardings d WHERE d.employment_id=employment.id AND d.last_day >= ${period.start}))
             AND coalesce((SELECT service_start_on FROM hr_employment_service_periods WHERE employment_id=employment.id), ${period.start}) < ${period.end}
             AND NOT EXISTS (SELECT 1 FROM hr_payroll_closed_employees AS claim WHERE claim.period_key=${periodKey} AND claim.employment_id=employment.id)
         )
@@ -3664,6 +3747,7 @@ export async function getHrPayrollSelfDetail(db: Database, userId: string, runId
 
 /** 未結帳或撤回後尚未再次結帳的試算可以刪除；已結帳薪資單與其明細是歷史文件，不提供物理刪除。 */
 export async function deleteHrPayrollRun(db: Database, runId: string, actor: HrActor) {
+  await assertHrOffboardingPaymentNotRecorded(db, runId);
   const [run] = await db.select({ id: hrPayrollRuns.id, status: hrPayrollRuns.status, periodKey: hrPayrollPeriods.periodKey, calculationInputJson: hrPayrollRuns.calculationInputJson }).from(hrPayrollRuns)
     .innerJoin(hrPayrollPeriods, eq(hrPayrollPeriods.id, hrPayrollRuns.payrollPeriodId))
     .where(eq(hrPayrollRuns.id, runId)).limit(1);
@@ -3742,6 +3826,7 @@ export async function closeHrPayrollRun(db: Database, runId: string, actor: HrAc
   const workerRows = await db.select({ workerId: hrPayrollWorkerResults.workerId }).from(hrPayrollWorkerResults).where(eq(hrPayrollWorkerResults.payrollRunId, runId));
   if (!run.sourceSnapshotJson || run.sourceSnapshotJson === "{}") throw new HrError(409, "此薪資批次沒有來源快照，請重新試算後再結帳。 ");
   const period = periodFromKey(run.periodKey);
+  await assertHrOffboardingsReady(db, employmentIds, period.periodKey);
   const currentSnapshot = await getPayrollSourceSnapshot(db, { period, employmentIds, workerIds: workerRows.map((row) => row.workerId) });
   if (!payrollSnapshotsMatch(currentSnapshot, run.sourceSnapshotJson)) throw new HrError(409, "薪資試算來源已變更，請重新試算後再結帳。 ");
   const annualLeaveSettlements = await listHrAnnualLeaveSettlementCandidates(db, { asOfDate: period.end, periodStart: period.start, employmentIds });
@@ -3794,7 +3879,8 @@ export async function closeHrPayrollRun(db: Database, runId: string, actor: HrAc
         AND NOT EXISTS (
           SELECT 1 FROM hr_employments AS employment
           INNER JOIN users AS account ON account.id=employment.employee_user_id
-          WHERE account.status IN ('active', 'invited') AND employment.archived_at IS NULL
+          WHERE ((account.status IN ('active', 'invited') AND employment.archived_at IS NULL)
+            OR EXISTS (SELECT 1 FROM hr_offboardings d WHERE d.employment_id=employment.id AND d.last_day >= ${period.start}))
             AND coalesce((SELECT service_start_on FROM hr_employment_service_periods WHERE employment_id=employment.id), ${period.start}) < ${period.end}
             AND NOT EXISTS (
               SELECT 1 FROM hr_payroll_closed_employees AS claim
@@ -3825,7 +3911,28 @@ export async function closeHrPayrollRun(db: Database, runId: string, actor: HrAc
   return getPayrollRunResult(db, runId);
 }
 
-async function payrollRunAnnualLeaveSettlementSourceKeys(db: Database, runId: string) {
+function annualLeaveReversalMetadata(rows: readonly { explanationJson: string }[]) {
+  const sourceKeys = new Set<string>();
+  const zeroEntitlementIds = new Set<string>();
+  for (const row of rows) {
+    try {
+      const explanation = JSON.parse(row.explanationJson) as { settlementItems?: unknown };
+      if (!Array.isArray(explanation.settlementItems)) continue;
+      for (const item of explanation.settlementItems) {
+        if (!item || typeof item !== "object") continue;
+        const entry = item as { sourceKey?: unknown; entitlementId?: unknown; unusedHalfHours?: unknown };
+        if (entry.unusedHalfHours === 0) {
+          if (typeof entry.entitlementId === "string") zeroEntitlementIds.add(entry.entitlementId);
+        } else if (typeof entry.sourceKey === "string" && entry.sourceKey.trim()) sourceKeys.add(entry.sourceKey);
+      }
+    } catch {
+      // 舊薪資明細沒有結構化折現說明時仍可撤回，append-only 台帳保持原樣。
+    }
+  }
+  return { sourceKeys: [...sourceKeys], zeroEntitlementIds: [...zeroEntitlementIds] };
+}
+
+async function payrollRunAnnualLeaveSettlementMetadata(db: Database, runId: string) {
   const rows = await db.select({ explanationJson: hrPayslipLines.explanationJson }).from(hrPayslipLines)
     .innerJoin(hrPayslips, eq(hrPayslips.id, hrPayslipLines.payslipId))
     .innerJoin(hrPayrollClosedEmployees, and(
@@ -3833,47 +3940,19 @@ async function payrollRunAnnualLeaveSettlementSourceKeys(db: Database, runId: st
       eq(hrPayrollClosedEmployees.employmentId, hrPayslips.employmentId),
     ))
     .where(and(eq(hrPayslips.payrollRunId, runId), eq(hrPayslipLines.lineKey, "annual_leave_settlement")));
-  const sourceKeys = new Set<string>();
-  for (const row of rows) {
-    try {
-      const explanation = JSON.parse(row.explanationJson) as { settlementItems?: unknown };
-      if (!Array.isArray(explanation.settlementItems)) continue;
-      for (const item of explanation.settlementItems) {
-        if (!item || typeof item !== "object") continue;
-        const sourceKey = (item as { sourceKey?: unknown }).sourceKey;
-        if (typeof sourceKey === "string" && sourceKey.trim()) sourceKeys.add(sourceKey);
-      }
-    } catch {
-      // 歷史資料若沒有可解析的折現說明，不應阻擋整批薪資撤回；原台帳仍維持 append-only。
-    }
-  }
-  return [...sourceKeys];
+  return annualLeaveReversalMetadata(rows);
 }
 
-/**
- * 撤回已確定發放的批次：保留薪資單與撤回原因供稽核，將批次退回 ready、清除結帳 claim，
- * 並把期間重新開放，讓這筆結果可以重新覆核或重新試算。
- */
-async function payrollRecordAnnualLeaveSettlementSourceKeys(db: Database, reference: HrPayrollRecordReference) {
-  if (reference.personKind !== "employee") return [];
+async function payrollRecordAnnualLeaveSettlementMetadata(db: Database, reference: HrPayrollRecordReference) {
+  if (reference.personKind !== "employee") return annualLeaveReversalMetadata([]);
   const rows = await db.select({ explanationJson: hrPayslipLines.explanationJson }).from(hrPayslipLines)
     .innerJoin(hrPayslips, eq(hrPayslips.id, hrPayslipLines.payslipId))
     .where(and(eq(hrPayslips.payrollRunId, reference.runId), eq(hrPayslips.employmentId, reference.personId), eq(hrPayslipLines.lineKey, "annual_leave_settlement")));
-  const sourceKeys = new Set<string>();
-  for (const row of rows) {
-    try {
-      const explanation = JSON.parse(row.explanationJson) as { settlementItems?: unknown };
-      if (Array.isArray(explanation.settlementItems)) for (const item of explanation.settlementItems) {
-        if (item && typeof item === "object" && typeof (item as { sourceKey?: unknown }).sourceKey === "string") sourceKeys.add((item as { sourceKey: string }).sourceKey);
-      }
-    } catch {
-      // 舊薪資明細沒有結構化折現說明時仍可撤回，append-only 台帳保持原樣。
-    }
-  }
-  return [...sourceKeys];
+  return annualLeaveReversalMetadata(rows);
 }
 
 export async function withdrawHrPayrollRecord(db: Database, reference: HrPayrollRecordReference, reason: string, actor: HrActor) {
+  if (reference.personKind === "employee") await assertHrOffboardingPaymentNotRecorded(db, reference.runId, reference.personId);
   const normalizedReason = reason.trim();
   if (!normalizedReason || normalizedReason.length > 1000) throw new HrError(400, "撤回原因必填且不可超過 1000 字。 ");
   const target = await findPayrollRecordRun(db, reference);
@@ -3886,11 +3965,11 @@ export async function withdrawHrPayrollRecord(db: Database, reference: HrPayroll
   const claimAt = await payrollRecordIsClosed(db, reference, target.periodKey);
   if (run.status !== "closed" && !claimAt) throw new HrError(409, "只有已確定發放的個人薪資紀錄可以撤回。 ");
 
-  const settlementSourceKeys = await payrollRecordAnnualLeaveSettlementSourceKeys(db, reference);
+  const { sourceKeys: settlementSourceKeys, zeroEntitlementIds } = await payrollRecordAnnualLeaveSettlementMetadata(db, reference);
   const mutations: SQL[] = [sql`INSERT INTO hr_payroll_record_withdrawals (payroll_run_id, person_kind, person_id, reason, withdrawn_by)
     VALUES (${reference.runId}, ${reference.personKind}, ${reference.personId}, ${normalizedReason}, ${actor.id}) RETURNING person_id`];
   const allowEmptyMutationIndexes = new Set<number>();
-  for (const mutation of buildHrAnnualLeaveSettlementReversalMutations(settlementSourceKeys, reference.runId, actor)) {
+  for (const mutation of buildHrAnnualLeaveSettlementReversalMutations(settlementSourceKeys, reference.runId, actor, zeroEntitlementIds)) {
     allowEmptyMutationIndexes.add(mutations.length);
     mutations.push(mutation);
   }
@@ -3911,6 +3990,7 @@ export async function withdrawHrPayrollRecord(db: Database, reference: HrPayroll
 }
 
 export async function withdrawHrPayrollRun(db: Database, runId: string, reason: string, actor: HrActor) {
+  await assertHrOffboardingPaymentNotRecorded(db, runId);
   const normalizedReason = reason.trim();
   if (!normalizedReason || normalizedReason.length > 1000) throw new HrError(400, "撤回原因必填且不可超過 1000 字。 ");
   const [run] = await db.select({
@@ -3927,8 +4007,8 @@ export async function withdrawHrPayrollRun(db: Database, runId: string, reason: 
   const hasClaims = await payrollRunHasAnyClaims(db, runId);
   if (run.status !== "closed" && !(run.status === "ready" && hasClaims)) throw new HrError(409, "只有已確定發放或已有逐筆確定發放結果的批次可以撤回。 ");
 
-  const settlementSourceKeys = await payrollRunAnnualLeaveSettlementSourceKeys(db, runId);
-  const reversalMutations = buildHrAnnualLeaveSettlementReversalMutations(settlementSourceKeys, runId, actor);
+  const { sourceKeys: settlementSourceKeys, zeroEntitlementIds } = await payrollRunAnnualLeaveSettlementMetadata(db, runId);
+  const reversalMutations = buildHrAnnualLeaveSettlementReversalMutations(settlementSourceKeys, runId, actor, zeroEntitlementIds);
   const mutations: SQL[] = [sql`INSERT INTO hr_payroll_withdrawals (payroll_run_id, reason, withdrawn_by)
     VALUES (${runId}, ${normalizedReason}, ${actor.id})
     RETURNING payroll_run_id`];

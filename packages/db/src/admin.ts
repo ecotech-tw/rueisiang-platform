@@ -231,7 +231,7 @@ export async function acceptInvitation(
   if (found.kind !== "ok") return found;
 
   const now = toDbTimestamp();
-  await db
+  const updated = await db
     .update(users)
     .set({
       passwordHash: await hashPassword(input.password),
@@ -244,9 +244,9 @@ export async function acceptInvitation(
       ...(input.displayName ? { displayName: input.displayName } : {}),
       updatedAt: sql`CURRENT_TIMESTAMP`,
     })
-    .where(eq(users.id, found.id));
+    .where(and(eq(users.id, found.id), sql`${users.status} <> 'disabled'`, eq(users.invitationTokenHash, await hashInviteToken(input.token)), sql`julianday(${users.invitationExpiresAt}) > julianday(${now})`)).returning({ id: users.id });
 
-  return found;
+  return updated.length ? found : { kind: "invalid" };
 }
 
 /**

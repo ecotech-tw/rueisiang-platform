@@ -28,7 +28,7 @@ export type HrFormalEmployee = Employee & { userId: string };
 export function isHrFormalEmployee(employee: Employee): employee is HrFormalEmployee {
   return employee.personKind !== "worker" && employee.userId !== null;
 }
-export interface Employment { id: string; employeeUserId: string | null; employeeNumber: string; position: string; supervisorUserId: string | null; supervisorName?: string | null; serviceStartOn?: string | null; archivedAt: string | null; attendanceMode?: "general" | "scheduled"; monthlyRestDays?: number | null; revision: number }
+export interface Employment { offboardedOn?: string | null; id: string; employeeUserId: string | null; employeeNumber: string; position: string; supervisorUserId: string | null; supervisorName?: string | null; serviceStartOn?: string | null; archivedAt: string | null; attendanceMode?: "general" | "scheduled"; monthlyRestDays?: number | null; revision: number }
 export interface Assignment { id: string; employmentId: string; scopeName: string; validFrom: string; validTo: string | null; revision: number }
 export interface AttendanceAssignment {
   id: string;

@@ -101,7 +101,10 @@ async function employmentIdFor(db: Database, userId: string, expectedEmploymentI
 async function employmentForInterval(db: Database, userId: string, start: string, end: string, expectedEmploymentId?: string) {
   stamp(start);
   stamp(end);
-  return employmentIdFor(db, userId, expectedEmploymentId);
+  const employmentId = await employmentIdFor(db, userId, expectedEmploymentId);
+  const [departure] = await db.all<{ lastDay: string; serviceStartOn: string }>(sql`SELECT d.last_day AS lastDay, s.service_start_on AS serviceStartOn FROM hr_offboardings d JOIN hr_employment_service_periods s ON s.employment_id=d.employment_id WHERE d.employment_id=${employmentId}`);
+  if (departure && (start < taipeiMidnightUtc(departure.serviceStartOn) || end > taipeiMidnightUtc(nextDate(departure.lastDay)))) throw new HrError(400, "加班時段不在原任職期間內，請確認實際離職日。 ");
+  return employmentId;
 }
 
 async function workerForInterval(db: Database, workerId: string, start: string, end: string) {
