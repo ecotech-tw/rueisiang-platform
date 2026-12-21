@@ -2,13 +2,15 @@
 import { QueryClient, QueryClientProvider, notifyManager } from "@tanstack/react-query";
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OffboardingPanel, OffboardingPlanDialog, type OffboardingDetail } from "./Offboarding.js";
+import { HrEmployeeDetail } from "./Employees.js";
 import type { Profile } from "./api.js";
 import type { HrSeveranceEstimate } from "@rueisiang/db/hr-severance-fields";
 
 vi.mock("../../shell/Toast.js", () => ({ useToast: () => ({ show: vi.fn() }) }));
+vi.mock("../../auth/session.js", () => ({ useSession: () => ({ user: { id: "admin", isHrAdministrator: true }, permissions: new Set(["hr:employee:read", "hr:employee:write", "hr:payroll:read", "hr:payroll:calculate", "admin:user:write"]) }) }));
 const profile: Profile = {
   employee: { userId: "user", personKind: "employee", employmentId: "employment", employeeNumber: "E001", legalName: "測試員工", accountName: "測試", displayName: "測試", email: "employee@example.test", position: "職員", userStatus: "active", employmentStatus: "active", revision: 1 },
   employments: [{ id: "employment", employeeUserId: "user", employeeNumber: "E001", position: "職員", supervisorUserId: null, serviceStartOn: "2026-01-01", archivedAt: null, revision: 1 }],
@@ -43,6 +45,7 @@ beforeEach(() => {
       if (url.endsWith("/severance-estimate")) return severanceResponse();
       return saveResponse();
     }
+    if (url.endsWith("/api/hr/employees/employment")) return Response.json(profile);
     if (url.includes("/offboarding")) return Response.json(detail);
     if (url.includes("/payroll/runs/")) return Response.json({ run: { employees: [{ employmentId: "employment", lines: [{ lineKey: "base_salary", direction: "earning", amountMinor: 1_800_000, explanation: { formulaDetail: "36,000 ÷ 30 × 15 天" } }] }], warnings: [], workers: [] } });
     throw new Error(`未預期的請求：${url}`);
@@ -54,8 +57,8 @@ afterEach(async () => {
   await act(async () => root.unmount()); client.clear(); container.remove(); vi.unstubAllGlobals();
   notifyManager.setScheduler((callback) => setTimeout(callback, 0));
 });
-async function render(node: React.ReactNode) {
-  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}>{node}</QueryClientProvider></MemoryRouter>));
+async function render(node: React.ReactNode, initialEntries = ["/"]) {
+  await act(async () => root.render(<MemoryRouter initialEntries={initialEntries}><QueryClientProvider client={client}>{node}</QueryClientProvider></MemoryRouter>));
 }
 async function mountDialog() {
   await render(<OffboardingPlanDialog profile={profile} employment={profile.employments[0]!} detail={detail} onClose={onClose} onSaved={onSaved} />);
@@ -98,6 +101,16 @@ async function mountPanel(props: Partial<ComponentProps<typeof OffboardingPanel>
 }
 
 describe("離職作業互動", () => {
+  it("完整員工內頁的導覽與離職區塊使用不同 key，不產生重複 key 警告", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await render(<Routes><Route path="/hr/employees/:id" element={<HrEmployeeDetail />} /></Routes>, ["/hr/employees/employment"]);
+      expect(document.querySelector("#employee-offboarding")).toBeTruthy();
+      expect(document.querySelector('nav[aria-label="員工檔案區塊導覽"]')).toBeTruthy();
+      expect(error.mock.calls.some((args) => args.some((value) => String(value).includes("same key")))).toBe(false);
+    } finally { error.mockRestore(); }
+  });
+
   it("未確認覆核聲明不能送出，畫面清楚警告立即停權及不會自動付款", async () => {
     await mountDialog();
     expect(button("確認離職並停用帳號").disabled).toBe(true);
