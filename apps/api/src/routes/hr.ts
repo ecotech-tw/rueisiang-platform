@@ -1,6 +1,6 @@
 import { DEVICE_SESSION_COOKIE, SESSION_COOKIE, can, clearCookie, readCookie, verifySession } from "@rueisiang/auth";
 import {
-  createHrOffboarding, getHrOffboarding, createHrOffboardingClockCorrection, updateHrOffboardingPlan, recordHrOffboardingPayment, estimateHrSeverance, type HrOffboardingPlan, type HrSeveranceInput,
+  createHrOffboarding, getHrOffboarding, createHrOffboardingClockCorrection, updateHrOffboardingPlan, recordHrOffboardingPayment, estimateHrSeverance, estimateHrOffboardingBonus, type HrOffboardingPlan, type HrSeveranceInput,
   AccountingError, cancelMyExpense, isMyExpense, listExpenseEditHistory, listExpenseFormOptions, listMyExpenses, resolveExpenseSubmitter,
   HrError, HrInsuranceRateError, HrRfidError, HR_ATTENDANCE_LOCATION_PAGE_SIZES, HR_EMPLOYEE_PAGE_SIZES, archiveHrEmployment, assignHrEmployee, beginHrRfidEnrollment, cancelHrRfidEnrollment, checkHrClockLocation, confirmHrRfidEnrollment, createHrAssignment, createHrAttendanceLocation, createHrAttendanceLocationAssignment, createHrClockEvent,
   cancelHrFormRequest, createHrCompensationVersion, deleteHrFormRequestDraft, voidHrCompensationVersion, createHrFormRequest, createHrInsuranceVersions, voidHrInsuranceVersions, endHrAssignment, endHrAttendanceLocationAssignment, getHrAttendanceLocation, getHrClockCalendar, getHrClockMapCenters, getHrOverview, getHrPerson,
@@ -24,6 +24,7 @@ import {
   createDeviceSession, createLineLiffSession, findUserByLineIdentity, getLineAccountLink, isHrSelfServiceUser, getHrWorkerAccount, linkHrWorkerAccount, linkLineAccount, loadAuthUser, listHrNotifications, markAllHrNotificationsRead, markHrNotificationRead, revokeDeviceSession, replaceLineAccount, unlinkLineAccount, useDeviceSession,
 } from "@rueisiang/db";
 import { Hono } from "hono";
+import type { HrOffboardingBonusInput } from "@rueisiang/db/hr-offboarding-bonus-fields";
 import { createMiddleware } from "hono/factory";
 import { employeePhotoBodyLimit, readEmployeePhoto, uploadEmployeePhoto, removeEmployeePhoto } from "../employee-photo-storage.js";
 import { editMyExpense } from "../expense-edits.js";
@@ -65,10 +66,20 @@ function severanceInput(input: Record<string, unknown>): HrSeveranceInput {
     monthlyAverageWageMinor: value.monthlyAverageWageMinor === undefined || value.monthlyAverageWageMinor === null ? null : integerValue(value, "monthlyAverageWageMinor", "月平均工資（分）", 1, 100_000_000_000),
     averageWageBasis: nullableText(value, "averageWageBasis", "平均工資覆核依據", 1000) ?? "", adjustmentReason: nullableText(value, "adjustmentReason", "資遣費調整原因", 1000) ?? "" };
 }
+function offboardingBonusInput(input: Record<string, unknown>): HrOffboardingBonusInput {
+  const raw = input.bonusCalculation;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new HTTPException(400, { message: "請提供獎金試算與覆核資料。" });
+  const value = raw as Record<string, unknown>;
+  if (value.mode !== "auto" && value.mode !== "manual") throw new HTTPException(400, { message: "獎金模式不正確。" });
+  const sourceHash = text(value, "sourceHash", "獎金來源版本", 64);
+  if (!/^[a-f0-9]{64}$/.test(sourceHash)) throw new HTTPException(400, { message: "獎金來源版本不正確，請重新試算。" });
+  return { mode: value.mode, sourceHash, adjustmentReason: nullableText(value, "adjustmentReason", "獎金調整原因", 1000) ?? "", resolveDeferred: booleanValue(value, "resolveDeferred", "未齊項目人工核定聲明", false) };
+}
 function offboardingPlan(input: Record<string, unknown>): HrOffboardingPlan {
   return {
     annualLeaveMonthlyWageMinor: integerValue(input, "annualLeaveMonthlyWageMinor", "特休折現正常工時月工資（分）", 0, 100_000_000_000),
     bonusMinor: integerValue(input, "bonusMinor", "已核定獎金（分）", 0, 100_000_000_000),
+    ...(input.bonusCalculation === undefined ? {} : { bonusCalculation: offboardingBonusInput(input) }),
     severanceMinor: integerValue(input, "severanceMinor", "資遣費（分）", 0, 100_000_000_000),
     severanceCalculation: severanceInput(input),
     noticePayMinor: integerValue(input, "noticePayMinor", "預告工資（分）", 0, 100_000_000_000),
@@ -1841,6 +1852,10 @@ export const hr = new Hono<AppEnv>()
   .get("/employments/:id/offboarding", requirePermission("hr:employee:read"), requirePermission("hr:payroll:read"), requireOffboardingAdmin, async (c) => {
     const lastDay = c.req.query("lastDay");
     return c.json(await getHrOffboarding(c.get("db"), c.req.param("id"), lastDay === undefined ? undefined : date({ lastDay }, "lastDay")!));
+  })
+  .post("/employments/:id/offboarding/bonus-estimate", requirePermission("hr:employee:read"), requirePermission("hr:payroll:read"), requireOffboardingAdmin, async (c) => {
+    const input = await body(c);
+    return c.json(await estimateHrOffboardingBonus(c.get("db"), c.req.param("id"), date(input, "lastDay")!));
   })
   .post("/employments/:id/offboarding/severance-estimate", requirePermission("hr:employee:read"), requirePermission("hr:payroll:read"), requireOffboardingAdmin, async (c) => {
     const input = await body(c);

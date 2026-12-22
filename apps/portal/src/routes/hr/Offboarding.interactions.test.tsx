@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OffboardingPanel, OffboardingPlanDialog, type OffboardingDetail } from "./Offboarding.js";
 import { HrEmployeeDetail } from "./Employees.js";
 import type { Profile } from "./api.js";
+import type { HrOffboardingBonusEstimate } from "@rueisiang/db/hr-offboarding-bonus-fields";
 import type { HrSeveranceEstimate } from "@rueisiang/db/hr-severance-fields";
 
 vi.mock("../../shell/Toast.js", () => ({ useToast: () => ({ show: vi.fn() }) }));
@@ -22,6 +23,10 @@ let client: QueryClient;
 let writes: Array<{ url: string; method: string; values: Record<string, unknown> }>;
 let saveResponse: () => Response;
 let severanceResponse: () => Response | Promise<Response>;
+let bonusResponse: (values: Record<string, unknown>) => Response | Promise<Response>;
+function bonusEstimate(lastDay: string, amount = 0): HrOffboardingBonusEstimate {
+  return { version: "hr-offboarding-bonus-v1", employmentId: "employment", lastDay, periodKey: lastDay.slice(0, 7), sourceHash: `${"a".repeat(56)}${lastDay.replaceAll("-", "")}`, calculatedMinor: amount, automaticMinor: amount, deferredCount: 0, items: [], warnings: [] };
+}
 const severanceEstimate: HrSeveranceEstimate = {
   version: "tw-severance-v1", serviceStartOn: "2026-01-01", lastDay: "2026-04-15", regime: "new", newSystemStartOn: null, entitled: true,
   averagePeriod: { start: "2026-01-01", endExclusive: "2026-04-15" }, wageMonths: [], monthlyAverageWageMinor: 4000000, averageWageFraction: { numeratorMinor: 4000000, denominator: 1 },
@@ -37,9 +42,11 @@ beforeEach(() => {
   writes = [];
   saveResponse = () => Response.json({ id: "employment" });
   severanceResponse = () => Response.json(severanceEstimate);
+  bonusResponse = (values) => Response.json(bonusEstimate(String(values.lastDay)));
   onClose.mockClear(); onSaved.mockClear();
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (url.endsWith("/bonus-estimate")) return bonusResponse(JSON.parse(String(init?.body)));
     if (init?.method && init.method !== "GET") {
       writes.push({ url, method: init.method, values: JSON.parse(String(init.body)) });
       if (url.endsWith("/severance-estimate")) return severanceResponse();
@@ -125,6 +132,8 @@ describe("離職作業互動", () => {
     await setInput("契約最後一天（含當天）", "2026-04-15");
     await setInput("離職說明／法定事由", "個人生涯規劃");
     await setInput("結算覆核依據", "工資、特休與稅款已核定");
+    await selectValue("績效／獎金金額模式", "手動調整");
+    await setInput("本次績效／獎金調整原因", "本次協議獎金，已核對明細");
     await setInput("本次已核定績效／獎金", "1234.56");
     await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
     await submit();
@@ -257,5 +266,92 @@ describe("離職作業互動", () => {
     await submit();
     expect(writes).toHaveLength(1);
     expect(onSaved).not.toHaveBeenCalled();
+  });
+});
+
+function populatedBonus(lastDay: string, deferred = false): HrOffboardingBonusEstimate {
+  const base = bonusEstimate(lastDay, 123_400);
+  const item = { policyId: "policy", policyVersionId: "version", policyMemberId: "member", policyName: "前月團體績效", bonusKind: "team_performance" as const, performancePeriod: "previous_month" as const, sourceMonth: "2026-03", sourceStart: "2026-03-01", sourceEnd: "2026-04-01", scopeIds: ["test:store:a"], status: "calculated" as const, automaticMinor: 123_400, reason: "", formulaDetail: "（出金 − 保底）× 10% × 本人權重 ÷ 全體權重 = NT$ 1,234", revenueMinor: 1_234_000, poolAmountMinor: 123_400, ratePpm: 100_000, guaranteeMinor: 0, weightUnits: 1, weightedTotal: 1, scheduledDays: null, covered: false, settledIn: [] };
+  return { ...base, automaticMinor: deferred ? null : base.automaticMinor, deferredCount: deferred ? 1 : 0, items: deferred ? [item, { ...item, policyId: "unknown", policyMemberId: "unknown-member", policyName: "當月整月團體績效", performancePeriod: "current_month", sourceMonth: "2026-04", sourceStart: "2026-04-01", sourceEnd: "2026-05-01", status: "deferred", automaticMinor: null, reason: "整月來源尚未結束", formulaDetail: "出金 × 比例 × 權重" }] : [item] };
+}
+async function reviewStatement() {
+  const checkbox = [...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find((node) => node.closest("label")?.textContent?.includes("我已確認"));
+  expect(checkbox).toBeTruthy(); await act(async () => checkbox!.click());
+}
+async function prepareBonus(deferred = false) {
+  bonusResponse = (values) => Response.json(populatedBonus(String(values.lastDay), deferred));
+  await mountDialog(); await setInput("契約最後一天（含當天）", "2026-04-15");
+  await setInput("離職說明／法定事由", "個人生涯規劃"); await setInput("結算覆核依據", "已核對出金、政策及未齊項目");
+}
+describe("離職獎金自動試算互動", () => {
+  it("自動帶入前月應發績效，顯示來源與算式，送出來源版本而非只有手填總額", async () => {
+    await prepareBonus();
+    expect(control("本次已核定績效／獎金").value).toBe("1234");
+    expect(control("本次已核定績效／獎金").readOnly).toBe(true);
+    expect(document.body.textContent).toContain("前月團體績效");
+    expect(document.body.textContent).toContain("2026-03-01 ～ 2026-04-01");
+    expect(document.body.textContent).toContain("本人權重 ÷ 全體權重");
+    expect(writes).toHaveLength(0);
+    await reviewStatement(); await submit();
+    expect(writes[0]!.values).toMatchObject({ bonusMinor: 123_400, bonusCalculation: { mode: "auto", sourceHash: populatedBonus("2026-04-15").sourceHash } });
+  });
+
+  it("手動調整原因必填，低於系統小計有警告且原試算仍可見", async () => {
+    await prepareBonus(); await selectValue("績效／獎金金額模式", "手動調整");
+    expect(control("本次已核定績效／獎金").value).toBe("1234");
+    await setInput("本次已核定績效／獎金", "1000"); await submit();
+    expect(writes).toHaveLength(0); expect(document.body.textContent).toContain("請填寫本次績效／獎金調整原因");
+    expect(document.body.textContent).toContain("人工獎金低於系統已可計算小計");
+    expect(document.body.textContent).toContain("NT$ 1,234");
+    await setInput("本次績效／獎金調整原因", "財務已核對外部明細及差額"); await reviewStatement(); await submit();
+    expect(writes[0]!.values).toMatchObject({ bonusMinor: 100_000, bonusCalculation: { mode: "manual", adjustmentReason: "財務已核對外部明細及差額" } });
+  });
+
+  it("未知項目顯示待核算，待補發及日期未填不能儲存，已齊小計仍自動帶入", async () => {
+    await prepareBonus(true); await reviewStatement();
+    expect(control("本次已核定績效／獎金").value).toBe("1234");
+    expect(document.body.textContent).toContain("待核算"); expect(document.body.textContent).toContain("未作零元結清");
+    expect(button("確認離職並停用帳號").disabled).toBe(true); await submit(); expect(writes).toHaveLength(0);
+    await setInput("待補發項目／負責人（必填）", "四月團體獎金，財務王員負責"); await setInput("預計核算日期", "2026-05-10");
+    expect(button("確認離職並停用帳號").disabled).toBe(false); await submit();
+    expect(writes[0]!.values).toMatchObject({ bonusMinor: 123_400, deferredBonusNote: "四月團體獎金，財務王員負責", deferredBonusDueOn: "2026-05-10", bonusCalculation: { mode: "auto", resolveDeferred: false } });
+  });
+
+  it("人工完整核定未齊項目必須另外聲明，不能只填金額就清掉待補發", async () => {
+    await prepareBonus(true); await selectValue("績效／獎金金額模式", "手動調整"); await setInput("本次已核定績效／獎金", "2000"); await setInput("本次績效／獎金調整原因", "全部未齊項目依財務外部明細核定");
+    await reviewStatement(); expect(button("確認離職並停用帳號").disabled).toBe(true);
+    const declaration = [...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find((node) => node.closest("label")?.textContent?.includes("我已依外部明細"));
+    await act(async () => declaration!.click()); await reviewStatement(); await submit();
+    expect(writes[0]!.values).toMatchObject({ bonusMinor: 200_000, bonusCalculation: { mode: "manual", resolveDeferred: true } });
+  });
+
+  it("讀取失敗不顯示假零，重新試算成功前即使程序送出也不能停權", async () => {
+    bonusResponse = () => Response.json({ error: "績效來源暫時無法讀取" }, { status: 503 });
+    await mountDialog(); expect(control("本次已核定績效／獎金").value).toBe("");
+    expect(document.body.textContent).toContain("績效來源暫時無法讀取"); await reviewStatement(); await submit(); expect(writes).toHaveLength(0);
+    bonusResponse = (values) => Response.json(populatedBonus(String(values.lastDay)));
+    await act(async () => button("重新試算獎金").click());
+    expect(control("本次已核定績效／獎金").value).toBe("1234"); expect(button("確認離職並停用帳號").disabled).toBe(true);
+  });
+
+  it("日期更改後忽略晚到的舊獎金預覽，不能以另一個來源日期核定", async () => {
+    let finish!: (response: Response) => void;
+    bonusResponse = (values) => values.lastDay === "2026-04-10" ? new Promise<Response>((resolve) => { finish = resolve; }) : Response.json(populatedBonus(String(values.lastDay)));
+    await mountDialog(); await setInput("契約最後一天（含當天）", "2026-04-10");
+    expect(control("本次已核定績效／獎金").value).toBe(""); expect(button("確認離職並停用帳號").disabled).toBe(true);
+    await setInput("契約最後一天（含當天）", "2026-04-15");
+    await act(async () => finish(Response.json({ ...populatedBonus("2026-04-10"), calculatedMinor: 900_000 })));
+    expect(control("本次已核定績效／獎金").value).toBe("1234");
+    await reviewStatement(); await submit(); expect(writes[0]!.values.bonusCalculation).toMatchObject({ sourceHash: populatedBonus("2026-04-15").sourceHash });
+  });
+
+  it("儲存來源衝突可原地重試預覽；新版本到達後重設覆核，不默默改金額就送出", async () => {
+    await prepareBonus(); saveResponse = () => Response.json({ error: "獎金來源已變更，請重新試算" }, { status: 409 });
+    await reviewStatement(); await submit(); expect(document.body.textContent).toContain("獎金來源已變更"); expect(writes).toHaveLength(1);
+    bonusResponse = (values) => Response.json({ ...populatedBonus(String(values.lastDay)), sourceHash: "b".repeat(64), calculatedMinor: 200_000 });
+    await act(async () => button("重新試算獎金").click());
+    expect(control("本次已核定績效／獎金").value).toBe("2000"); expect(button("確認離職並停用帳號").disabled).toBe(true);
+    expect(control("離職說明／法定事由").value).toBe("個人生涯規劃");
+    await submit(); expect(writes).toHaveLength(1);
   });
 });

@@ -1,4 +1,5 @@
 import { type HrPersonalData } from "@rueisiang/db/hr-profile-fields";
+import type { HrOffboardingBonusEstimate } from "@rueisiang/db/hr-offboarding-bonus-fields";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "../../shell/Toast.js";
 
@@ -448,6 +449,13 @@ export function useHrPersonnelRoster(enabled = true) {
  */
 export function useHrQuery<T>(path: string, enabled = true, options: { keepPreviousData?: boolean; refetchInterval?: number | false } = {}) {
   return useQuery({ queryKey: ["hr", path], queryFn: () => request<T>(path), enabled, retry: false, refetchInterval: options.refetchInterval, placeholderData: options.keepPreviousData === false ? undefined : keepPreviousData });
+}
+export function useHrOffboardingBonusEstimate(employmentId: string, lastDay: string) {
+  return useQuery({
+    queryKey: ["hr", "offboarding-bonus-estimate", employmentId, lastDay],
+    queryFn: ({ signal }) => request<HrOffboardingBonusEstimate>(`/employments/${encodeURIComponent(employmentId)}/offboarding/bonus-estimate`, { method: "POST", body: JSON.stringify({ lastDay }), signal }),
+    enabled: /^\d{4}-\d{2}-\d{2}$/.test(lastDay), retry: false,
+  });
 }
 export function useHrInsuranceEstimate(employmentId: string, input: InsuranceEstimateRequest | null) {
   const signature = input ? JSON.stringify(input) : "disabled";

@@ -1,5 +1,6 @@
 import { and, asc, count, desc, eq, like, or, sql, type SQL } from "drizzle-orm";
 import type { Database } from "./client.js";
+import type { HrOffboardingBonusInput, HrOffboardingBonusItem, HrOffboardingBonusEstimate, HrOffboardingBonusSnapshot } from "./hr-offboarding-bonus-fields.js";
 import { parseDbTimestamp } from "./db-timestamp.js";
 import { assertHrOffboardingsReady, assertHrOffboardingPaymentNotRecorded, offboardingNextDay } from "./hr-offboarding.js";
 import { hrOffboardings } from "./schema/hr-offboarding.js";
@@ -57,8 +58,8 @@ import { hrEmploymentServicePeriods, hrEmployments, hrWorkerAccountLinks } from 
 import { hrEmploymentAttendanceSettings } from "./schema/hr-attendance.js";
 import { hrCalendarDayScopes, hrCalendarDays, hrOvertimeRequests, hrScheduleEntries, hrScheduleVersions, hrScheduleWorkerEntries, hrScheduleWorkers, hrShiftVersions, hrSpecialWorkdayAssignments, hrSpecialWorkdayRules, hrWorkerOvertimeRequests } from "./schema/hr-scheduling.js";
 import { users } from "./schema/auth.js";
-import { taipeiDateFromUtcWallClock, taipeiMidnightUtc } from "./taipei-time.js";
-import { scopes } from "./schema/reports.js";
+import { formatTaipeiDate, taipeiDateFromUtcWallClock, taipeiMidnightUtc } from "./taipei-time.js";
+import { scopes, reportPayoutDaily, reportRuns } from "./schema/reports.js";
 
 const PPM = 1_000_000;
 /** 獎金規則明定以新臺幣元四捨五入，金額本身以分保存，所以先除 100 再乘回去。 */
@@ -100,11 +101,11 @@ function payrollFormulaTotal(parts: PayrollCalculationPart[], totalMinor: number
 const PAYROLL_DEMO_WARNING = "本版未計算勞健保扣款：員工尚未建立有效的加保版本。";
 const PAYROLL_RUN_NAME_MAX_LENGTH = 20;
 const PAYROLL_RUN_NAME_ELLIPSIS = "...";
-const PAYROLL_ENGINE_VERSION = "hr-payroll-demo-v12";
+const PAYROLL_ENGINE_VERSION = "hr-payroll-demo-v13";
 const offboardingLastDay = sql<string | null>`(SELECT last_day FROM hr_offboardings WHERE employment_id=${hrEmployments.id})`;
 const offboardingSourceFields = {
   employmentId: hrOffboardings.employmentId, lastDay: hrOffboardings.lastDay, reason: hrOffboardings.reason,
-  annualLeaveMonthlyWageMinor: hrOffboardings.annualLeaveMonthlyWageMinor, bonusMinor: hrOffboardings.bonusMinor,
+  annualLeaveMonthlyWageMinor: hrOffboardings.annualLeaveMonthlyWageMinor, bonusMinor: hrOffboardings.bonusMinor, bonusCalculationJson: hrOffboardings.bonusCalculationJson,
   severanceMinor: hrOffboardings.severanceMinor, severanceCalculationJson: hrOffboardings.severanceCalculationJson, noticePayMinor: hrOffboardings.noticePayMinor,
   calculationBasis: hrOffboardings.calculationBasis, deferredBonusNote: hrOffboardings.deferredBonusNote, deferredBonusDueOn: hrOffboardings.deferredBonusDueOn,
 };
@@ -828,8 +829,11 @@ async function getPayrollSourceSnapshot(db: Database, input: PayrollSourceSnapsh
    * 已解除的版本不是薪資的來源，它的店與排班也不該進快照：那些 Scope 的出金事後變動時，
    * 會把一個跟這次薪資無關的異動當成「來源已變更」，擋住結帳並逼人重新試算。
    */
+  // 離職獎金有獨立來源覆核；未用於本次款項的整月出金不能拖住最後薪資。
+  const bonusEmploymentValues = sql`SELECT selected.id FROM hr_employments selected WHERE selected.id IN (${employmentValues})
+    AND NOT EXISTS (SELECT 1 FROM hr_offboardings departure WHERE departure.employment_id=selected.id AND departure.last_day>=${input.period.start} AND departure.last_day<${input.period.end} AND departure.bonus_calculation_json IS NOT NULL)`;
   const relevantBonusVersionIds = sql`SELECT member_version.policy_version_id FROM hr_bonus_policy_members AS member_version
-    WHERE member_version.employment_id IN (${employmentValues})
+    WHERE member_version.employment_id IN (${bonusEmploymentValues})
       AND member_version.valid_from < ${input.period.end}
       AND (member_version.valid_to IS NULL OR member_version.valid_to > ${input.period.start})
       AND EXISTS (SELECT 1 FROM hr_bonus_policy_versions AS member_policy_version
@@ -913,7 +917,7 @@ async function getPayrollSourceSnapshot(db: Database, input: PayrollSourceSnapsh
       .from(hrEmployments).leftJoin(hrScheduleWorkers, eq(hrEmployments.id, hrScheduleWorkers.employmentId)).where(and(workerFilter, eq(hrEmployments.personKind, "worker"))),
     db.select().from(hrWorkerCompensationVersions).where(and(inJsonArray(hrWorkerCompensationVersions.workerId, workerIds), sql`${hrWorkerCompensationVersions.voidedAt} IS NULL`, sql`${hrWorkerCompensationVersions.validFrom} < ${input.period.end}`, sql`(${hrWorkerCompensationVersions.validTo} IS NULL OR ${hrWorkerCompensationVersions.validTo} > ${input.period.start})`)),
     listHrSpecialWorkdaysForPayroll(db, input.period.start, input.period.end, { employmentIds: input.employmentIds, workerIds: input.workerIds }),
-    db.select().from(hrBonusPolicyMembers).where(and(inJsonArray(hrBonusPolicyMembers.employmentId, employmentIds), sql`${hrBonusPolicyMembers.validFrom} < ${input.period.end}`, sql`(${hrBonusPolicyMembers.validTo} IS NULL OR ${hrBonusPolicyMembers.validTo} > ${input.period.start})`)),
+    db.select().from(hrBonusPolicyMembers).where(and(sql`${hrBonusPolicyMembers.employmentId} IN (${bonusEmploymentValues})`, sql`${hrBonusPolicyMembers.validFrom} < ${input.period.end}`, sql`(${hrBonusPolicyMembers.validTo} IS NULL OR ${hrBonusPolicyMembers.validTo} > ${input.period.start})`)),
     db.select().from(hrBonusPolicyVersions).where(sql`${hrBonusPolicyVersions.id} IN (${relevantBonusVersionIds})`),
     db.select().from(hrBonusPolicies).where(sql`${hrBonusPolicies.id} IN (SELECT policy_id FROM hr_bonus_policy_versions WHERE id IN (${relevantBonusVersionIds}))`),
     db.select().from(hrBonusPolicyVersionScopes).where(sql`${hrBonusPolicyVersionScopes.policyVersionId} IN (${relevantBonusVersionIds})`),
@@ -951,7 +955,10 @@ async function getPayrollSourceSnapshot(db: Database, input: PayrollSourceSnapsh
     days: [...days].map(([workDate, value]) => ({ workDate, ...value })).sort((left, right) => left.workDate.localeCompare(right.workDate)),
   })).sort((left, right) => left.id.localeCompare(right.id));
   const offboardings = await db.select(offboardingSourceFields).from(hrOffboardings).where(inJsonArray(hrOffboardings.employmentId, employmentIds));
+  const automaticEmployeeIds = input.employmentIds.filter((id) => !offboardings.some((departure) => departure.employmentId === id && departure.lastDay >= input.period.start && departure.lastDay < input.period.end && departure.bonusCalculationJson));
+  const bonusClaims = await listPayrollBonusClaims(db, input.period.periodKey, automaticEmployeeIds);
   return stableJson({
+    ...(bonusClaims.length ? { bonusClaims } : {}),
     periodKey: input.period.periodKey,
     ...(offboardings.length ? { offboardings } : {}),
     ...(requiresTemplateGrouping ? { scheduleAllocationGrouping: "template-v2", allocationWorkerStates: allocationWorkerRows } : {}),
@@ -1072,8 +1079,8 @@ async function getPayrollRunResult(db: Database, runId: string, warnings: string
 }
 
 interface AssignedBonusPolicy {
-  version: Pick<HrBonusPolicyVersion, "id" | "scopeId" | "bonusKind" | "performancePeriod" | "ratePpm" | "guaranteeMinor"> & { scopeIds: string[] };
-  member: Pick<HrBonusPolicyMember, "id" | "employmentId" | "weightUnits">;
+  version: Pick<HrBonusPolicyVersion, "id" | "policyId" | "scopeId" | "bonusKind" | "performancePeriod" | "ratePpm" | "guaranteeMinor" | "validFrom" | "validTo"> & { scopeIds: string[] };
+  member: Pick<HrBonusPolicyMember, "id" | "employmentId" | "weightUnits" | "validFrom" | "validTo">;
   policyName: string;
 }
 
@@ -1188,6 +1195,194 @@ function calculateAssignedBonus(
     missingPayoutDates: missingPayoutDates(eligibleDays, payouts),
     formula: scopeIds.length > 1 ? "Σ 各櫃點 max(0, 櫃點期間出金 - 保底) × 比例 × 本人權重 ÷ 全體權重，四捨五入到元" : "max(0, 期間出金 - 保底) × 比例 × 本人權重 ÷ 全體權重，四捨五入到元",
   };
+}
+
+async function listPayrollBonusAssignments(db: Database, period: { start: string; end: string }): Promise<AssignedBonusPolicy[]> {
+  const rows = await db.select({
+    versionId: sql<string>`${hrBonusPolicyVersions.id}`.as("bonus_assignment_version_id"),
+    policyId: sql<string>`${hrBonusPolicyVersions.policyId}`.as("bonus_assignment_policy_id"),
+    scopeId: sql<string>`${hrBonusPolicyVersions.scopeId}`.as("bonus_assignment_scope_id"),
+    bonusKind: sql<HrBonusKind>`${hrBonusPolicyVersions.bonusKind}`.as("bonus_assignment_kind"),
+    performancePeriod: sql<HrBonusPerformancePeriod>`${hrBonusPolicyVersions.performancePeriod}`.as("bonus_assignment_period"),
+    ratePpm: sql<number>`${hrBonusPolicyVersions.ratePpm}`.as("bonus_assignment_rate"),
+    guaranteeMinor: sql<number>`${hrBonusPolicyVersions.guaranteeMinor}`.as("bonus_assignment_guarantee"),
+    versionFrom: sql<string>`${hrBonusPolicyVersions.validFrom}`.as("bonus_assignment_version_from"),
+    versionTo: sql<string | null>`${hrBonusPolicyVersions.validTo}`.as("bonus_assignment_version_to"),
+    memberId: sql<string>`${hrBonusPolicyMembers.id}`.as("bonus_assignment_member_id"),
+    weightUnits: sql<number>`${hrBonusPolicyMembers.weightUnits}`.as("bonus_assignment_weight"),
+    employmentId: sql<string>`${hrBonusPolicyMembers.employmentId}`.as("bonus_assignment_employment_id"),
+    memberFrom: sql<string>`${hrBonusPolicyMembers.validFrom}`.as("bonus_assignment_member_from"),
+    memberTo: sql<string | null>`${hrBonusPolicyMembers.validTo}`.as("bonus_assignment_member_to"),
+    policyName: sql<string>`${hrBonusPolicies.name}`.as("bonus_assignment_name"),
+  }).from(hrBonusPolicyMembers).innerJoin(hrBonusPolicyVersions, eq(hrBonusPolicyVersions.id, hrBonusPolicyMembers.policyVersionId))
+    .innerJoin(hrBonusPolicies, eq(hrBonusPolicies.id, hrBonusPolicyVersions.policyId))
+    .where(and(eq(hrBonusPolicies.active, 1), sql`${hrBonusPolicyVersions.voidedAt} IS NULL`,
+      sql`${hrBonusPolicyVersions.validFrom} < ${period.end} AND (${hrBonusPolicyVersions.validTo} IS NULL OR ${hrBonusPolicyVersions.validTo} > ${period.start})`,
+      sql`${hrBonusPolicyMembers.validFrom} < ${period.end} AND (${hrBonusPolicyMembers.validTo} IS NULL OR ${hrBonusPolicyMembers.validTo} > ${period.start})`));
+  const scopeRows = await db.select().from(hrBonusPolicyVersionScopes).where(inJsonArray(hrBonusPolicyVersionScopes.policyVersionId, [...new Set(rows.map((row) => row.versionId))]));
+  return rows.map((row) => ({
+    version: { id: row.versionId, policyId: row.policyId, scopeId: row.scopeId, scopeIds: scopeRows.filter((scope) => scope.policyVersionId === row.versionId).map((scope) => scope.scopeId).sort(), bonusKind: normalizeBonusKind(row.bonusKind), performancePeriod: row.performancePeriod, ratePpm: row.ratePpm, guaranteeMinor: row.guaranteeMinor, validFrom: row.versionFrom, validTo: row.versionTo },
+    member: { id: row.memberId, employmentId: row.employmentId, weightUnits: row.weightUnits, validFrom: row.memberFrom, validTo: row.memberTo }, policyName: row.policyName,
+  }));
+}
+
+async function loadPayrollBonusPerformance(db: Database, period: { start: string; end: string; year: number; month: number }, assignments: AssignedBonusPolicy[]) {
+  const previous = previousPeriod(period);
+  const scopeIds = [...new Set(assignments.flatMap((item) => item.version.scopeIds.length ? item.version.scopeIds : [item.version.scopeId]))];
+  const employmentIds = [...new Set(assignments.map((item) => item.member.employmentId))];
+  const [payoutRows, scheduleRows] = await Promise.all([
+    listEffectiveDailyPayouts(db, { scopeIds, start: previous.start, end: period.end }),
+    db.select({ employmentId: hrScheduleEntries.employmentId, scopeId: hrScheduleEntries.scopeId, workDate: hrScheduleEntries.workDate }).from(hrScheduleEntries)
+      .innerJoin(hrScheduleVersions, eq(hrScheduleVersions.id, hrScheduleEntries.scheduleVersionId))
+      .where(and(eq(hrScheduleVersions.status, "published"),
+        sql`${hrScheduleVersions.versionNumber} = (SELECT max(latest.version_number) FROM hr_schedule_versions AS latest WHERE latest.period_start = hr_schedule_versions.period_start AND latest.period_end = hr_schedule_versions.period_end AND latest.status = 'published')`,
+        inJsonArray(hrScheduleEntries.employmentId, employmentIds), sql`${hrScheduleEntries.workDate} >= ${previous.start} AND ${hrScheduleEntries.workDate} < ${period.end}`)),
+  ]);
+  // 出金表是元；薪資只在這個共用邊界換成分，預覽和正式月結不可各算一份。
+  const payouts = new Map(payoutRows.map((row) => [dayKey(row.scopeId, row.businessDate), row.payoutAmount * 100]));
+  const bonusScheduledDays = new Map<string, Set<string>>();
+  for (const row of scheduleRows) {
+    const days = bonusScheduledDays.get(row.employmentId) ?? new Set<string>();
+    days.add(dayKey(row.scopeId, row.workDate)); bonusScheduledDays.set(row.employmentId, days);
+  }
+  const membersByVersion = new Map<string, Array<{ employmentId: string; weightUnits: number }>>();
+  for (const item of assignments) membersByVersion.set(item.version.id, [...(membersByVersion.get(item.version.id) ?? []), { employmentId: item.member.employmentId, weightUnits: item.member.weightUnits }]);
+  return { payouts, bonusScheduledDays, membersByVersion, payoutRows, scheduleRows, scopeIds };
+}
+
+interface PayrollBonusClaim { employmentId: string; policyId: string; sourceMonth: string; runId: string; periodKey: string }
+async function listPayrollBonusClaims(db: Database, periodKey: string, employmentIds: readonly string[]): Promise<PayrollBonusClaim[]> {
+  if (!employmentIds.length) return [];
+  const period = periodFromKey(periodKey);
+  const previous = previousPeriod(period).start.slice(0, 7);
+  return db.all<PayrollBonusClaim>(sql`SELECT DISTINCT s.employment_id AS employmentId, s.policy_id AS policyId, s.source_month AS sourceMonth, s.payroll_run_id AS runId, s.period_key AS periodKey
+    FROM hr_payroll_bonus_sources s JOIN hr_payroll_closed_employees c ON c.employment_id=s.employment_id AND c.payroll_run_id=s.payroll_run_id AND c.period_key=s.period_key
+    WHERE s.employment_id IN (${jsonArrayValues(employmentIds)}) AND s.period_key<>${periodKey} AND s.source_month IN (${previous}, ${periodKey})
+      AND NOT EXISTS (SELECT 1 FROM hr_payroll_withdrawals w WHERE w.payroll_run_id=c.payroll_run_id)
+      AND NOT EXISTS (SELECT 1 FROM hr_payroll_record_withdrawals w WHERE w.payroll_run_id=c.payroll_run_id AND w.person_kind='employee' AND w.person_id=c.employment_id)
+    ORDER BY employmentId, policyId, sourceMonth, periodKey, runId`);
+}
+
+function assignedBonusExplanation(assignment: AssignedBonusPolicy, bonus: CalculatedAssignedBonus) {
+  const scopeCount = assignment.version.scopeIds.length || 1;
+  const base = scopeCount > 1 && assignment.version.bonusKind === "team_performance"
+    ? `Σ各櫃點 max(0, 櫃點業績 − ${payrollFormulaMoney(assignment.version.guaranteeMinor)}) × ${payrollFormulaPercent(assignment.version.ratePpm)}`
+    : `max(0, ${payrollFormulaMoney(bonus.revenueMinor)} − ${payrollFormulaMoney(assignment.version.guaranteeMinor)}) × ${payrollFormulaPercent(assignment.version.ratePpm)}`;
+  const formulaDetail = assignment.version.bonusKind === "individual_performance"
+    ? `${base} = ${payrollFormulaMoney(bonus.amountMinor)}（四捨五入至元）`
+    : `${base} × 本人權重 ${assignment.member.weightUnits} ÷ 全體權重 ${bonus.weightedTotal} = ${payrollFormulaMoney(bonus.amountMinor)}（每人最後四捨五入至元；顯示獎金池 ${payrollFormulaMoney(bonus.poolAmountMinor)}）`;
+  return { policyName: assignment.policyName, policyVersionId: assignment.version.id, policyMemberId: assignment.member.id, bonusKind: assignment.version.bonusKind, performancePeriod: assignment.version.performancePeriod,
+    revenueMinor: bonus.revenueMinor, revenueByScopeMinor: bonus.revenueByScopeMinor, poolAmountMinor: bonus.poolAmountMinor, scheduledDays: bonus.scheduledDays, weightUnits: assignment.member.weightUnits,
+    weightedTotal: bonus.weightedTotal, missingPayoutDates: bonus.missingPayoutDates, guaranteeMinor: assignment.version.guaranteeMinor, ratePpm: assignment.version.ratePpm, formula: bonus.formula, formulaDetail, rounding: "nearest_ntd_dollar" };
+}
+
+async function offboardingBonusState(db: Database, employmentId: string, lastDay: string) {
+  if (!isDateOnly(lastDay) || lastDay < "1900-01-01" || lastDay > "9998-12-31") throw new HrError(400, "獎金試算的離職日不正確。 ");
+  const [employee] = await db.select({ serviceStartOn: hrEmploymentServicePeriods.serviceStartOn }).from(hrEmployments)
+    .leftJoin(hrEmploymentServicePeriods, eq(hrEmploymentServicePeriods.employmentId, hrEmployments.id)).where(and(eq(hrEmployments.id, employmentId), eq(hrEmployments.personKind, "employee"))).limit(1);
+  if (!employee) throw new HrError(404, "找不到正式員工任職資料。 ");
+  if (!employee.serviceStartOn || employee.serviceStartOn > lastDay) throw new HrError(409, "請先確認服務年資起算日與契約最後一天。 ");
+  const period = periodFromKey(lastDay.slice(0, 7)), cutoff = offboardingNextDay(lastDay);
+  const all = await listPayrollBonusAssignments(db, period);
+  const own = all.filter((item) => item.member.employmentId === employmentId && item.member.validFrom < cutoff && item.version.validFrom < cutoff);
+  const ids = new Set(own.map((item) => item.version.id));
+  const teamIds = new Set(own.filter((item) => item.version.bonusKind === "team_performance").map((item) => item.version.id));
+  const assignments = all.filter((item) => ids.has(item.version.id) && (item.member.employmentId === employmentId || teamIds.has(item.version.id)));
+  const performance = await loadPayrollBonusPerformance(db, period, assignments);
+  const previous = previousPeriod(period);
+  const individualStarts = [...new Set(own.filter((item) => item.version.bonusKind === "individual_performance").map((item) => item.version.performancePeriod === "previous_month" ? previous.start : period.start))];
+  const [rawPayouts, scheduleVersions, allClaims] = await Promise.all([
+    db.select({ scopeId: reportPayoutDaily.scopeId, businessDate: reportPayoutDaily.businessDate, origin: reportPayoutDaily.recordOrigin, amount: reportPayoutDaily.payoutAmount, reportRunId: reportPayoutDaily.reportRunId, runStatus: reportRuns.status, updatedAt: reportPayoutDaily.updatedAt }).from(reportPayoutDaily)
+      .leftJoin(reportRuns, eq(reportRuns.id, reportPayoutDaily.reportRunId)).where(and(inJsonArray(reportPayoutDaily.scopeId, performance.scopeIds), sql`${reportPayoutDaily.businessDate} >= ${previous.start} AND ${reportPayoutDaily.businessDate} < ${period.end}`)),
+    individualStarts.length ? db.select().from(hrScheduleVersions).where(inJsonArray(hrScheduleVersions.periodStart, individualStarts)) : Promise.resolve([]),
+    listPayrollBonusClaims(db, period.periodKey, [employmentId]),
+  ]);
+  const ownDays = performance.bonusScheduledDays.get(employmentId) ?? new Set<string>();
+  performance.bonusScheduledDays.set(employmentId, new Set([...ownDays].filter((key) => dateOfKey(key) >= employee.serviceStartOn! && dateOfKey(key) <= lastDay)));
+  const claims = allClaims.filter((claim) => own.some((item) => item.version.policyId === claim.policyId));
+  const rawByKey = new Map<string, (typeof rawPayouts)[number]>();
+  for (const row of rawPayouts) {
+    const key = dayKey(row.scopeId, row.businessDate);
+    if (!rawByKey.has(key) || row.origin === "manual") rawByKey.set(key, row);
+  }
+  const requiredKeys = new Set<string>(), personalKeys = new Set<string>();
+  const today = formatTaipeiDate(new Date());
+  const items: HrOffboardingBonusItem[] = own.map((assignment) => {
+    const version = assignment.version;
+    const source = version.performancePeriod === "previous_month" ? previous : { start: period.start, end: version.bonusKind === "individual_performance" ? cutoff : period.end };
+    const sourceMonth = source.start.slice(0, 7);
+    const scopeIds = version.scopeIds.length ? version.scopeIds : [version.scopeId];
+    const eligibleKeys = version.bonusKind === "team_performance"
+      ? scopeIds.flatMap((scopeId) => dateRange(source.start, source.end).map((date) => dayKey(scopeId, date)))
+      : [...(performance.bonusScheduledDays.get(employmentId) ?? [])].filter((key) => scopeIds.includes(scopeOfKey(key)) && dateOfKey(key) >= source.start && dateOfKey(key) < source.end);
+    const calculated = calculateAssignedBonus(assignment, { ...period, end: version.performancePeriod === "current_month" && version.bonusKind === "individual_performance" ? cutoff : period.end }, performance.payouts, performance.bonusScheduledDays, performance.membersByVersion.get(version.id) ?? []);
+    const settledIn = claims.filter((claim) => claim.policyId === version.policyId && claim.sourceMonth === sourceMonth).map(({ runId, periodKey }) => ({ runId, periodKey }));
+    let reason = "";
+    if (source.end > today) reason = "來源期間尚未結束，不能把尚未產生的業績當成零。";
+    if (version.performancePeriod === "current_month" && version.bonusKind === "team_performance" && source.end > today) reason = "當月整月團體績效尚未結束；不自行縮短月份或按天折算保底。";
+    const full = (from: string, to: string | null) => from <= period.start && (to === null || to >= period.end);
+    const members = assignments.filter((item) => item.version.id === version.id);
+    if (!full(version.validFrom, version.validTo) || members.some((item) => !full(item.member.validFrom, item.member.validTo)) || new Set(members.map((item) => item.member.employmentId)).size !== members.length || own.filter((item) => item.version.policyId === version.policyId && item.version.performancePeriod === version.performancePeriod).length !== 1) reason = "政策／成員月中異動或重複版本，須由 HR 確認歸屬及分配，不重複套整月公式。";
+    if (version.bonusKind === "individual_performance") {
+      const sourceMonthEnd = periodFromKey(sourceMonth).end;
+      const published = scheduleVersions.filter((row) => row.periodStart === `${sourceMonth}-01` && row.periodEnd === sourceMonthEnd && row.status === "published").sort((a, b) => b.versionNumber - a.versionNumber)[0];
+      if (!published || scheduleVersions.some((row) => row.periodStart === `${sourceMonth}-01` && row.versionNumber > published.versionNumber && (row.status === "draft" || row.status === "pending"))) reason = "缺少可確認的已發布來源月份班表，不能把尚未發布的排班當成沒有績效。";
+    }
+    for (const key of eligibleKeys) {
+      requiredKeys.add(key);
+      if (version.bonusKind === "individual_performance") personalKeys.add(key);
+    }
+    for (const key of eligibleKeys) {
+      const effective = rawByKey.get(key);
+      if (!performance.payouts.has(key) || !effective || effective.origin === "imported" && effective.runStatus !== "succeeded") { reason = `${reason ? `${reason} ` : ""}缺少部分櫃點／日期的完整出金來源，或來源匯入尚未成功。`; break; }
+    }
+    return { policyId: version.policyId, policyVersionId: version.id, policyMemberId: assignment.member.id, policyName: assignment.policyName, bonusKind: version.bonusKind, performancePeriod: version.performancePeriod,
+      sourceMonth, sourceStart: source.start, sourceEnd: source.end, scopeIds, status: settledIn.length ? "already_settled" : reason ? "deferred" : "calculated",
+      automaticMinor: settledIn.length || reason ? null : calculated.amountMinor, reason: settledIn.length ? "同政策、同來源月份已在其他薪資期間核定，本次不重複給付。" : reason,
+      formulaDetail: reason || settledIn.length ? calculated.formula : assignedBonusExplanation(assignment, calculated).formulaDetail, revenueMinor: calculated.revenueMinor, poolAmountMinor: calculated.poolAmountMinor, ratePpm: version.ratePpm,
+      guaranteeMinor: version.guaranteeMinor, weightUnits: assignment.member.weightUnits, weightedTotal: calculated.weightedTotal, scheduledDays: calculated.scheduledDays, covered: false, settledIn };
+  });
+  const evidence = { employmentId, lastDay, serviceStartOn: employee.serviceStartOn, assignments,
+    payouts: performance.payoutRows.filter((row) => requiredKeys.has(dayKey(row.scopeId, row.businessDate))),
+    payoutSources: [...requiredKeys].map((key) => ({ key, source: rawByKey.get(key) ?? null })),
+    scheduleRows: performance.scheduleRows.filter((row) => row.employmentId === employmentId && personalKeys.has(dayKey(row.scopeId, row.workDate))), scheduleVersions, claims, outcomes: items };
+  return { period, items, evidence };
+}
+
+export async function estimateHrOffboardingBonus(db: Database, employmentId: string, lastDay: string): Promise<HrOffboardingBonusEstimate> {
+  const before = await offboardingBonusState(db, employmentId, lastDay);
+  const evidence = stableJson(before.evidence);
+  const after = await offboardingBonusState(db, employmentId, lastDay);
+  if (evidence !== stableJson(after.evidence)) throw new HrError(409, "獎金來源在讀取期間變更，請重新試算。 ");
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(evidence)));
+  const sourceHash = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  const deferredCount = before.items.filter((item) => item.status === "deferred").length;
+  const calculatedMinor = before.items.filter((item) => item.status === "calculated").reduce((sum, item) => sum + item.automaticMinor!, 0);
+  if (!Number.isSafeInteger(calculatedMinor) || calculatedMinor > 100_000_000_000) throw new HrError(400, "獎金試算金額超過可核定範圍，請確認來源。 ");
+  return { version: "hr-offboarding-bonus-v1", employmentId, lastDay, periodKey: before.period.periodKey, sourceHash, calculatedMinor, automaticMinor: deferredCount ? null : calculatedMinor, deferredCount, items: before.items,
+    warnings: deferredCount ? ["尚有未齊資料項目；本次只採已可計算小計，不代表所有獎金為零或已結清。"] : before.items.length ? [] : ["未套用本期獎金政策；若另有協議給付，請切換人工核定並記錄來源。"] };
+}
+
+export async function resolveHrOffboardingBonus(db: Database, employmentId: string, lastDay: string, plan: { bonusMinor: number; calculationBasis: string; deferredBonusNote: string; deferredBonusDueOn: string | null; bonusCalculation?: HrOffboardingBonusInput }): Promise<HrOffboardingBonusSnapshot> {
+  const estimate = await estimateHrOffboardingBonus(db, employmentId, lastDay);
+  const input = plan.bonusCalculation ?? { mode: "manual", sourceHash: estimate.sourceHash, adjustmentReason: plan.calculationBasis, resolveDeferred: false };
+  if (input.sourceHash !== estimate.sourceHash) throw new HrError(409, "獎金來源或日期已變更，請重新試算後覆核。 ");
+  if (input.mode !== "auto" && input.mode !== "manual") throw new HrError(400, "請選擇獎金核定模式。 ");
+  const adjustmentReason = input.adjustmentReason?.trim() ?? "";
+  if (input.mode === "manual" && (!adjustmentReason || adjustmentReason.length > 1000)) throw new HrError(400, "人工調整獎金須填寫原因與來源依據（最多 1000 字）。 ");
+  if (input.mode === "auto" && (plan.bonusMinor !== estimate.calculatedMinor || input.resolveDeferred)) throw new HrError(409, "本次獎金必須符合系統已可計算小計；額外給付請明確切換人工模式。 ");
+  const resolveDeferred = input.mode === "manual" && input.resolveDeferred === true;
+  if (estimate.deferredCount && !resolveDeferred && (!plan.deferredBonusNote.trim() || !plan.deferredBonusDueOn)) throw new HrError(400, "獎金尚有未齊資料項目，請列明待補發項目、負責人與預計核算日；不可直接當成零元結清。 ");
+  const items = estimate.items.map((item) => ({ ...item, covered: item.status === "calculated" || item.status === "deferred" && resolveDeferred, ...(item.status === "deferred" && resolveDeferred ? { status: "manual" as const, reason: adjustmentReason } : {}) }));
+  return { ...estimate, items, mode: input.mode, finalMinor: plan.bonusMinor, adjustmentReason, resolveDeferred, legacyInput: !plan.bonusCalculation };
+}
+
+export async function hrOffboardingBonusNeedsReview(db: Database, employmentId: string, lastDay: string, json: string | null) {
+  if (!json) return false;
+  try {
+    const saved = JSON.parse(json) as HrOffboardingBonusSnapshot;
+    return saved.version !== "hr-offboarding-bonus-v1" || saved.sourceHash !== (await estimateHrOffboardingBonus(db, employmentId, lastDay)).sourceHash;
+  } catch (error) { if (error instanceof HrError || error instanceof SyntaxError) return true; throw error; }
 }
 
 export interface HrPayrollCandidateExclusions {
@@ -1465,36 +1660,7 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
     sql`${hrClockEvents.occurredAt} >= ${periodStartUtc}`,
     sql`${hrClockEvents.occurredAt} < ${periodEndUtc}`,
   ));
-  const bonusAssignmentRows = await db.select({
-    versionId: sql<string>`${hrBonusPolicyVersions.id}`.as("bonus_assignment_version_id"),
-    scopeId: sql<string>`${hrBonusPolicyVersions.scopeId}`.as("bonus_assignment_scope_id"),
-    bonusKind: sql<HrBonusKind>`${hrBonusPolicyVersions.bonusKind}`.as("bonus_assignment_kind"),
-    performancePeriod: sql<HrBonusPerformancePeriod>`${hrBonusPolicyVersions.performancePeriod}`.as("bonus_assignment_period"),
-    ratePpm: sql<number>`${hrBonusPolicyVersions.ratePpm}`.as("bonus_assignment_rate"),
-    guaranteeMinor: sql<number>`${hrBonusPolicyVersions.guaranteeMinor}`.as("bonus_assignment_guarantee"),
-    memberId: sql<string>`${hrBonusPolicyMembers.id}`.as("bonus_assignment_member_id"),
-    weightUnits: sql<number>`${hrBonusPolicyMembers.weightUnits}`.as("bonus_assignment_weight"),
-    employmentId: sql<string>`${hrBonusPolicyMembers.employmentId}`.as("bonus_assignment_employment_id"),
-    policyName: sql<string>`${hrBonusPolicies.name}`.as("bonus_assignment_name"),
-  }).from(hrBonusPolicyMembers)
-    .innerJoin(hrBonusPolicyVersions, eq(hrBonusPolicyVersions.id, hrBonusPolicyMembers.policyVersionId))
-    .innerJoin(hrBonusPolicies, eq(hrBonusPolicies.id, hrBonusPolicyVersions.policyId))
-    .where(and(
-      eq(hrBonusPolicies.active, 1),
-      sql`${hrBonusPolicyVersions.voidedAt} IS NULL`,
-      sql`${hrBonusPolicyVersions.validFrom} < ${period.end}`,
-      sql`(${hrBonusPolicyVersions.validTo} IS NULL OR ${hrBonusPolicyVersions.validTo} > ${period.start})`,
-      sql`${hrBonusPolicyMembers.validFrom} < ${period.end}`,
-      sql`(${hrBonusPolicyMembers.validTo} IS NULL OR ${hrBonusPolicyMembers.validTo} > ${period.start})`,
-    ));
-  const bonusScopeRows = await db.select({ policyVersionId: hrBonusPolicyVersionScopes.policyVersionId, scopeId: hrBonusPolicyVersionScopes.scopeId }).from(hrBonusPolicyVersionScopes);
-  const bonusScopesByVersion = new Map<string, string[]>();
-  for (const row of bonusScopeRows) bonusScopesByVersion.set(row.policyVersionId, [...(bonusScopesByVersion.get(row.policyVersionId) ?? []), row.scopeId]);
-  const bonusAssignments: AssignedBonusPolicy[] = bonusAssignmentRows.map((row) => ({
-    version: { id: row.versionId, scopeId: row.scopeId, scopeIds: bonusScopesByVersion.get(row.versionId) ?? [row.scopeId], bonusKind: normalizeBonusKind(row.bonusKind), performancePeriod: row.performancePeriod, ratePpm: row.ratePpm, guaranteeMinor: row.guaranteeMinor },
-    member: { id: row.memberId, employmentId: row.employmentId, weightUnits: row.weightUnits },
-    policyName: row.policyName,
-  }));
+  const bonusAssignments = await listPayrollBonusAssignments(db, period);
   // D1 的多個讀取不是一個長交易；重新擷取來源並比對，避免試算讀到來源異動前後的混合版本。
   const sourceSnapshotBeforeCalculation = await getPayrollSourceSnapshot(db, {
     period,
@@ -1506,44 +1672,8 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
     const saved = readState.employments.find((row) => row.id === employee.employmentId);
     return !saved || saved.lastDay !== employee.lastDay || saved.serviceStartOn !== employee.serviceStartOn;
   })) throw new HrError(409, "任職或離職結算來源在試算期間變更，請重新試算。 ");
-  const previous = previousPeriod(period);
-  /*
-   * 獎金的兩個輸入：政策涵蓋的店在來源月份的每日出金，以及成員的已發布排班。
-   * 排班只有個人績效用得到（業績只算本人排到的日子）；團體績效只看出金與權重。
-   * 出金與排班都涵蓋前一個月，因為政策可以設定以前月業績計算。
-   */
-  const bonusScopeIds = [...new Set(bonusAssignments.flatMap((item) => item.version.scopeIds.length ? item.version.scopeIds : [item.version.scopeId]))];
-  const bonusMemberIds = [...new Set(bonusAssignments.map((item) => item.member.employmentId))];
-  const [payoutRows, bonusScheduleRows] = await Promise.all([
-    listEffectiveDailyPayouts(db, { scopeIds: bonusScopeIds, start: previous.start, end: period.end }),
-    bonusMemberIds.length
-      ? db.select({ employmentId: hrScheduleEntries.employmentId, scopeId: hrScheduleEntries.scopeId, workDate: hrScheduleEntries.workDate }).from(hrScheduleEntries)
-        .innerJoin(hrScheduleVersions, eq(hrScheduleVersions.id, hrScheduleEntries.scheduleVersionId))
-        .where(and(
-          eq(hrScheduleVersions.status, "published"),
-          // 一個月可能有多個已發布版本，只認每個月份編號最大的那一版。
-          sql`${hrScheduleVersions.versionNumber} = (SELECT max(latest.version_number) FROM hr_schedule_versions AS latest WHERE latest.period_start = hr_schedule_versions.period_start AND latest.period_end = hr_schedule_versions.period_end AND latest.status = 'published')`,
-          inJsonArray(hrScheduleEntries.employmentId, bonusMemberIds),
-          sql`${hrScheduleEntries.workDate} >= ${previous.start}`, sql`${hrScheduleEntries.workDate} < ${period.end}`,
-        ))
-      : Promise.resolve([]),
-  ]);
-  /*
-   * 出金表存的是**新臺幣元**，薪資一律是分。換算只能在這一個邊界做：listEffectiveDailyPayouts
-   * 也給報表用，報表要的是元。漏掉這個 ×100，獎金會安靜地少 100 倍——而且只要測試資料
-   * 也寫成分，測試會跟著一起錯而照樣是綠的。
-   */
-  const payouts = new Map<string, number>(payoutRows.map((row) => [dayKey(row.scopeId, row.businessDate), row.payoutAmount * 100]));
-  const bonusScheduledDays = new Map<string, Set<string>>();
-  for (const row of bonusScheduleRows) {
-    const days = bonusScheduledDays.get(row.employmentId) ?? new Set<string>();
-    days.add(dayKey(row.scopeId, row.workDate));
-    bonusScheduledDays.set(row.employmentId, days);
-  }
-  const membersByVersion = new Map<string, Array<{ employmentId: string; weightUnits: number }>>();
-  for (const item of bonusAssignments) {
-    membersByVersion.set(item.version.id, [...(membersByVersion.get(item.version.id) ?? []), { employmentId: item.member.employmentId, weightUnits: item.member.weightUnits }]);
-  }
+  const { payouts, bonusScheduledDays, membersByVersion } = await loadPayrollBonusPerformance(db, period, bonusAssignments);
+  const bonusClaims = await listPayrollBonusClaims(db, period.periodKey, employees.map((employee) => employee.employmentId));
   // 一般辦公模式的日支項目看的是這一份：行事曆說是平日的才算上班日，補班日在裡面、國定假日不在。
   const dayTypes = await resolveDayTypes(db, calendarDays);
   const workdayDates = new Set(calendarDays.filter((date) => dayTypes.get(date) === "weekday"));
@@ -2314,6 +2444,11 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
     let bonusLineNumber = 0;
     const departure = departureById.get(employee.employmentId);
     for (const assignment of bonusAssignments.filter((item) => !departure && item.member.employmentId === employee.employmentId)) {
+      const sourceMonth = assignment.version.performancePeriod === "previous_month" ? previousPeriod(period).start.slice(0, 7) : period.periodKey;
+      if (bonusClaims.some((claim) => claim.employmentId === employee.employmentId && claim.policyId === assignment.version.policyId && claim.sourceMonth === sourceMonth)) {
+        calculationWarnings.add(`${employee.employeeName} 的「${assignment.policyName}」${sourceMonth} 來源已在其他薪資期間核定，本次不重複給付。`);
+        continue;
+      }
       const bonus = calculateAssignedBonus(assignment, period, payouts, bonusScheduledDays, membersByVersion.get(assignment.version.id) ?? []);
       const monthLabel = assignment.version.performancePeriod === "previous_month" ? "前月" : "當月";
       /*
@@ -2328,32 +2463,7 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
       }
       if (bonus.amountMinor > 0) {
         bonusLineNumber += 1;
-        const scopeCount = assignment.version.scopeIds.length || 1;
-        const bonusBaseFormula = scopeCount > 1 && assignment.version.bonusKind === "team_performance"
-          ? `Σ各櫃點 max(0, 櫃點業績 − ${payrollFormulaMoney(assignment.version.guaranteeMinor)}) × ${payrollFormulaPercent(assignment.version.ratePpm)}`
-          : `max(0, ${payrollFormulaMoney(bonus.revenueMinor)} − ${payrollFormulaMoney(assignment.version.guaranteeMinor)}) × ${payrollFormulaPercent(assignment.version.ratePpm)}`;
-        const bonusFormulaDetail = assignment.version.bonusKind === "individual_performance"
-          ? `${bonusBaseFormula} = ${payrollFormulaMoney(bonus.amountMinor)}（四捨五入至元）`
-          : `${bonusBaseFormula} × 本人權重 ${assignment.member.weightUnits} ÷ 全體權重 ${bonus.weightedTotal} = ${payrollFormulaMoney(bonus.amountMinor)}（每人最後四捨五入至元；顯示獎金池 ${payrollFormulaMoney(bonus.poolAmountMinor)}）`;
-        lines.push({ lineKey: `bonus_${bonusLineNumber}`, direction: "earning", amountMinor: bonus.amountMinor, explanation: {
-          policyName: assignment.policyName,
-          policyVersionId: assignment.version.id,
-          policyMemberId: assignment.member.id,
-          bonusKind: assignment.version.bonusKind,
-          performancePeriod: assignment.version.performancePeriod,
-          revenueMinor: bonus.revenueMinor,
-          revenueByScopeMinor: bonus.revenueByScopeMinor,
-          poolAmountMinor: bonus.poolAmountMinor,
-          scheduledDays: bonus.scheduledDays,
-          weightUnits: assignment.member.weightUnits,
-          weightedTotal: bonus.weightedTotal,
-          missingPayoutDates: bonus.missingPayoutDates,
-          guaranteeMinor: assignment.version.guaranteeMinor,
-          ratePpm: assignment.version.ratePpm,
-          formula: bonus.formula,
-          formulaDetail: bonusFormulaDetail,
-          rounding: "nearest_ntd_dollar",
-        } });
+        lines.push({ lineKey: `bonus_${bonusLineNumber}`, direction: "earning", amountMinor: bonus.amountMinor, explanation: assignedBonusExplanation(assignment, bonus) });
       }
     }
 
@@ -2363,13 +2473,15 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
         ["severance_pay", "資遣費", departure.severanceMinor],
         ["notice_pay", "預告工資（HR 覆核）", departure.noticePayMinor],
       ] as const) {
-        if (amountMinor > 0) {
+        if (amountMinor > 0 || lineKey === "offboarding_bonus" && departure.bonusCalculationJson) {
           const severance = lineKey === "severance_pay" && departure.severanceCalculationJson ? JSON.parse(departure.severanceCalculationJson) as { formula: string; automaticMinor: number | null; adjustmentReason: string } : null;
-          const formulaDetail = severance ? `${severance.formula} 原試算 ${severance.automaticMinor === null ? "資料不足" : payrollFormulaMoney(severance.automaticMinor)}；HR 核定 ${payrollFormulaMoney(amountMinor)}${severance.adjustmentReason ? `；調整原因：${severance.adjustmentReason}` : ""}；${departure.calculationBasis}` : `HR 核定 ${payrollFormulaMoney(amountMinor)}；${departure.calculationBasis}`;
-          lines.push({ lineKey, direction: "earning", amountMinor, explanation: { itemName, lastDay: departure.lastDay, formulaDetail, calculationBasis: departure.calculationBasis, ...(severance ? { severanceCalculation: severance } : {}) } });
+          const bonus = lineKey === "offboarding_bonus" && departure.bonusCalculationJson ? JSON.parse(departure.bonusCalculationJson) as HrOffboardingBonusSnapshot : null;
+          const bonusDetail = bonus ? `已可計算小計 ${payrollFormulaMoney(bonus.calculatedMinor)}；HR 核定 ${payrollFormulaMoney(amountMinor)}${bonus.adjustmentReason ? `；調整依據：${bonus.adjustmentReason}` : ""}；${bonus.items.map((item) => `${item.policyName}（${item.sourceMonth}）：${item.status === "already_settled" ? "已在其他期間核定，本次排除" : item.status === "deferred" ? "尚待補發，未作零元結清" : item.formulaDetail}`).join("；")}` : null;
+          const formulaDetail = bonusDetail ?? (severance ? `${severance.formula} 原試算 ${severance.automaticMinor === null ? "資料不足" : payrollFormulaMoney(severance.automaticMinor)}；HR 核定 ${payrollFormulaMoney(amountMinor)}${severance.adjustmentReason ? `；調整原因：${severance.adjustmentReason}` : ""}；${departure.calculationBasis}` : `HR 核定 ${payrollFormulaMoney(amountMinor)}；${departure.calculationBasis}`);
+          lines.push({ lineKey, direction: "earning", amountMinor, explanation: { itemName, lastDay: departure.lastDay, formulaDetail, calculationBasis: departure.calculationBasis, ...(severance ? { severanceCalculation: severance } : {}), ...(bonus ? { bonusCalculation: bonus } : {}) } });
         }
       }
-      calculationWarnings.add(`${employee.employeeName}：離職月份績效改採 HR 核定獎金，不再疊加系統業績獎金；固定敘薪項目仍依原規則計算。請覆核補休折現、前期未付款及稅款加扣項。`);
+      calculationWarnings.add(`${employee.employeeName}：離職績效使用已保存的獎金試算／HR 核定，不再疊加同一政策來源；固定敘薪項目仍依原規則計算。請覆核待補發、補休折現、前期未付款及稅款加扣項。`);
       if (departure.deferredBonusNote) calculationWarnings.add(`${employee.employeeName} 尚有待補發：${departure.deferredBonusNote}（預計 ${departure.deferredBonusDueOn} 核算）；本次未包含此未知金額，不代表全部付清。`);
     }
     const adjustmentRows = payrollAdjustments.get(employee.employmentId) ?? [];
