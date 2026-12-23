@@ -18,13 +18,13 @@ WHERE l.line_key GLOB 'bonus_[0-9]*'
   AND json_extract(l.explanation, '$.performancePeriod') IN ('current_month', 'previous_month')
 UNION
 SELECT DISTINCT l.payroll_run_id, l.employment_id, l.period_key,
-  json_extract(CASE WHEN json_valid(item.value) THEN item.value ELSE '{}' END, '$.policyId') AS policy_id,
-  json_extract(CASE WHEN json_valid(item.value) THEN item.value ELSE '{}' END, '$.sourceMonth') AS source_month
-FROM lines l, json_each(l.explanation, '$.bonusCalculation.items') item
-WHERE l.line_key='offboarding_bonus'
-  AND json_extract(CASE WHEN json_valid(item.value) THEN item.value ELSE '{}' END, '$.covered')=1
-  AND json_extract(CASE WHEN json_valid(item.value) THEN item.value ELSE '{}' END, '$.policyId') IS NOT NULL
-  AND json_extract(CASE WHEN json_valid(item.value) THEN item.value ELSE '{}' END, '$.sourceMonth') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]';
+  json_extract(l.explanation, '$.bonusSource.policyId') AS policy_id,
+  json_extract(l.explanation, '$.bonusSource.sourceMonth') AS source_month
+FROM lines l
+WHERE l.line_key GLOB 'offboarding_bonus_source_[0-9]*'
+  AND json_extract(l.explanation, '$.bonusSource.covered')=1
+  AND json_extract(l.explanation, '$.bonusSource.policyId') IS NOT NULL
+  AND json_extract(l.explanation, '$.bonusSource.sourceMonth') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]';
 --> statement-breakpoint
 CREATE TRIGGER hr_payroll_bonus_source_insert_guard
 BEFORE INSERT ON hr_payroll_closed_employees

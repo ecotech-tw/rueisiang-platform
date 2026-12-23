@@ -110,6 +110,40 @@ describe("離職獎金試算、稽核與同來源防重發", () => {
     expect(d1.sqlite.prepare("SELECT count(*) n FROM hr_payroll_bonus_sources").get()).toEqual({ n: 1 });
   });
 
+  it("四十項政策逐項保存不可變依據，不超過單行長度限制且不重複計入總額", async () => {
+    for (let index = 0; index < 40; index++) await policy();
+    completeMarch(); const value = await estimate(); expect(JSON.stringify(value).length).toBeGreaterThan(20_000);
+    await offboard(value); const run = await calculate();
+    const employee = run.employees[0]!;
+    expect(employee.netMinor).toBe(1_800_000 + 40 * 300_000);
+    const sources = employee.lines.filter((line) => line.lineKey.startsWith("offboarding_bonus_source_"));
+    expect(sources).toHaveLength(40);
+    expect(sources.every((line) => line.amountMinor === 0 && JSON.stringify(line.explanation).length <= 20_000)).toBe(true);
+    expect(sources.map((line) => line.explanation.bonusSource)).toEqual(expect.arrayContaining(value.items.map((item) => ({ ...item, covered: true }))));
+    expect((await approve(run.runId)).status).toBe(200);
+    expect(d1.sqlite.prepare("SELECT count(*) n FROM hr_payroll_bonus_sources").get()).toEqual({ n: 40 });
+    expect(saved().items).toHaveLength(40);
+  });
+
+  it("升級前未帶獎金快照的離職試算，新增 nullable 欄位不影響原核定", async () => {
+    await offboard(await estimate());
+    d1.sqlite.prepare("UPDATE hr_offboardings SET bonus_calculation_json=NULL WHERE employment_id=?").run(employmentId);
+    const run = await calculate();
+    const row = d1.sqlite.prepare("SELECT source_snapshot_json FROM hr_payroll_runs WHERE id=?").get(run.runId) as { source_snapshot_json: string };
+    const old = JSON.parse(row.source_snapshot_json) as { offboardings: Array<Record<string, unknown>> };
+    expect(old.offboardings[0]!.bonusCalculationJson).toBeNull(); delete old.offboardings[0]!.bonusCalculationJson;
+    d1.sqlite.prepare("UPDATE hr_payroll_runs SET engine_version='hr-payroll-demo-v12', source_snapshot_json=? WHERE id=?").run(JSON.stringify(old), run.runId);
+    expect((await approve(run.runId)).status).toBe(200);
+  });
+
+  it("舊 nullable 案件補上實際獎金快照仍使舊試算失效，不過度正規化來源", async () => {
+    await offboard(await estimate()); const original = JSON.stringify(saved());
+    d1.sqlite.prepare("UPDATE hr_offboardings SET bonus_calculation_json=NULL WHERE employment_id=?").run(employmentId);
+    const run = await calculate();
+    d1.sqlite.prepare("UPDATE hr_offboardings SET bonus_calculation_json=? WHERE employment_id=?").run(original, employmentId);
+    expect((await approve(run.runId)).status).toBe(409);
+  });
+
   it("僅採前月團體績效時，不把無關當月出金當成最後薪資來源變更", async () => {
     await policy(); completeMarch(); const value = await estimate(); await offboard(value); const run = await calculate();
     payout("2026-04-16", 99_999);

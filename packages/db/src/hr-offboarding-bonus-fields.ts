@@ -20,6 +20,7 @@ export interface HrOffboardingBonusItem {
   reason: string;
   formulaDetail: string;
   revenueMinor: number;
+  revenueByScopeMinor: Record<string, number>;
   poolAmountMinor: number;
   ratePpm: number;
   guaranteeMinor: number;

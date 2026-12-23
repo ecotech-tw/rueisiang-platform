@@ -748,6 +748,13 @@ function payrollSnapshotsMatch(currentValue: string, savedValue: string) {
     }
     // 新欄位的預設值不代表舊來源變動；真正改用 elapsed 仍必須被比對出來。
     for (const snapshot of [current, saved]) {
+      // 升級前缺鍵與新增 nullable 欄位的空值等價，實際核定資料仍須完整比對。
+      if (Array.isArray(snapshot.offboardings)) snapshot.offboardings = snapshot.offboardings.map((departure) => {
+        if (!departure || typeof departure !== "object" || Array.isArray(departure)) return departure;
+        const value = { ...departure } as Record<string, unknown>;
+        if (value.bonusCalculationJson === null) delete value.bonusCalculationJson;
+        return value;
+      });
       if (Array.isArray(snapshot.leaves)) snapshot.leaves = snapshot.leaves.map((leave) => {
         if (!leave || typeof leave !== "object" || Array.isArray(leave)) return leave;
         return { calculationMode: "work_segments", ...leave };
@@ -1339,7 +1346,7 @@ async function offboardingBonusState(db: Database, employmentId: string, lastDay
     return { policyId: version.policyId, policyVersionId: version.id, policyMemberId: assignment.member.id, policyName: assignment.policyName, bonusKind: version.bonusKind, performancePeriod: version.performancePeriod,
       sourceMonth, sourceStart: source.start, sourceEnd: source.end, scopeIds, status: settledIn.length ? "already_settled" : reason ? "deferred" : "calculated",
       automaticMinor: settledIn.length || reason ? null : calculated.amountMinor, reason: settledIn.length ? "同政策、同來源月份已在其他薪資期間核定，本次不重複給付。" : reason,
-      formulaDetail: reason || settledIn.length ? calculated.formula : assignedBonusExplanation(assignment, calculated).formulaDetail, revenueMinor: calculated.revenueMinor, poolAmountMinor: calculated.poolAmountMinor, ratePpm: version.ratePpm,
+      formulaDetail: reason || settledIn.length ? calculated.formula : assignedBonusExplanation(assignment, calculated).formulaDetail, revenueMinor: calculated.revenueMinor, revenueByScopeMinor: calculated.revenueByScopeMinor, poolAmountMinor: calculated.poolAmountMinor, ratePpm: version.ratePpm,
       guaranteeMinor: version.guaranteeMinor, weightUnits: assignment.member.weightUnits, weightedTotal: calculated.weightedTotal, scheduledDays: calculated.scheduledDays, covered: false, settledIn };
   });
   const evidence = { employmentId, lastDay, serviceStartOn: employee.serviceStartOn, assignments,
@@ -2476,9 +2483,13 @@ export async function calculateHrPayroll(db: Database, input: HrPayrollCalculati
         if (amountMinor > 0 || lineKey === "offboarding_bonus" && departure.bonusCalculationJson) {
           const severance = lineKey === "severance_pay" && departure.severanceCalculationJson ? JSON.parse(departure.severanceCalculationJson) as { formula: string; automaticMinor: number | null; adjustmentReason: string } : null;
           const bonus = lineKey === "offboarding_bonus" && departure.bonusCalculationJson ? JSON.parse(departure.bonusCalculationJson) as HrOffboardingBonusSnapshot : null;
-          const bonusDetail = bonus ? `已可計算小計 ${payrollFormulaMoney(bonus.calculatedMinor)}；HR 核定 ${payrollFormulaMoney(amountMinor)}${bonus.adjustmentReason ? `；調整依據：${bonus.adjustmentReason}` : ""}；${bonus.items.map((item) => `${item.policyName}（${item.sourceMonth}）：${item.status === "already_settled" ? "已在其他期間核定，本次排除" : item.status === "deferred" ? "尚待補發，未作零元結清" : item.formulaDetail}`).join("；")}` : null;
+          const bonusDetail = bonus ? `已可計算小計 ${payrollFormulaMoney(bonus.calculatedMinor)}；HR 核定 ${payrollFormulaMoney(amountMinor)}${bonus.adjustmentReason ? `；調整依據：${bonus.adjustmentReason}` : ""}；共 ${bonus.items.length} 項政策來源另列覆核明細，不另加計給付。${bonus.deferredCount && !bonus.resolveDeferred ? "未齊項目仍待補發，未作零元結清。" : ""}` : null;
+          // 每行有 20,000 字限制；逐政策保存完整依據，總額行不重複內嵌無界陣列。
+          const bonusSummary = bonus ? (({ items: _items, ...summary }) => summary)(bonus) : null;
+          if (bonus) bonus.items.forEach((item, index) => lines.push({ lineKey: `offboarding_bonus_source_${index + 1}`, direction: "earning", amountMinor: 0,
+            explanation: { itemName: `獎金來源覆核（不另加計）：${item.policyName}`, formulaDetail: `${item.sourceStart} ～ ${item.sourceEnd}（不含末日）；${item.status === "deferred" ? "待核算，未知金額不作零元結清。" : item.status === "already_settled" ? "其他期間已核定，本次排除。" : item.formulaDetail}${item.reason ? `；${item.reason}` : ""}`, sourceHash: bonus.sourceHash, bonusSource: item } }));
           const formulaDetail = bonusDetail ?? (severance ? `${severance.formula} 原試算 ${severance.automaticMinor === null ? "資料不足" : payrollFormulaMoney(severance.automaticMinor)}；HR 核定 ${payrollFormulaMoney(amountMinor)}${severance.adjustmentReason ? `；調整原因：${severance.adjustmentReason}` : ""}；${departure.calculationBasis}` : `HR 核定 ${payrollFormulaMoney(amountMinor)}；${departure.calculationBasis}`);
-          lines.push({ lineKey, direction: "earning", amountMinor, explanation: { itemName, lastDay: departure.lastDay, formulaDetail, calculationBasis: departure.calculationBasis, ...(severance ? { severanceCalculation: severance } : {}), ...(bonus ? { bonusCalculation: bonus } : {}) } });
+          lines.push({ lineKey, direction: "earning", amountMinor, explanation: { itemName, lastDay: departure.lastDay, formulaDetail, calculationBasis: departure.calculationBasis, ...(severance ? { severanceCalculation: severance } : {}), ...(bonusSummary ? { bonusCalculation: bonusSummary } : {}) } });
         }
       }
       calculationWarnings.add(`${employee.employeeName}：離職績效使用已保存的獎金試算／HR 核定，不再疊加同一政策來源；固定敘薪項目仍依原規則計算。請覆核待補發、補休折現、前期未付款及稅款加扣項。`);
