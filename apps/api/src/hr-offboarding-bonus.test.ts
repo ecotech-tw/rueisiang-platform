@@ -1,8 +1,9 @@
 import { SESSION_COOKIE, newSessionClaims, signSession } from "@rueisiang/auth";
-import { createDatabase, syncSystemRoles, type HrPayrollRunResult } from "@rueisiang/db";
+import { calculateHrPayroll, createDatabase, syncSystemRoles, type HrPayrollRunResult } from "@rueisiang/db";
 import type { HrOffboardingBonusEstimate, HrOffboardingBonusSnapshot } from "@rueisiang/db/hr-offboarding-bonus-fields";
 import { hrBonusPolicies, hrBonusPolicyMembers, hrBonusPolicyVersions, hrBonusPolicyVersionScopes, hrCompensationVersions, hrScheduleEntries, hrScheduleVersions, hrShiftTemplates, hrShiftVersions, scopes, userPermissionGrants, userRoleAssignments, users } from "@rueisiang/db/schema";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as offboardingModule from "../../../packages/db/src/hr-offboarding.js";
 import app from "./index.js";
 import { createTargetOnlyD1, type LocalD1 } from "./local-d1/d1.js";
 
@@ -57,6 +58,15 @@ async function calculate(month?: string) {
 async function approve(runId: string) {
   return request("/hr/payroll/records/approve", "POST", { records: [{ runId, personKind: "employee", personId: employmentId }] });
 }
+function afterReadiness(mutation: () => void) {
+  const original = offboardingModule.assertHrOffboardingsReady;
+  const mutate = vi.fn(mutation);
+  vi.spyOn(offboardingModule, "assertHrOffboardingsReady").mockImplementation(async (...args) => {
+    await original(...args);
+    if (!mutate.mock.calls.length) mutate();
+  });
+  return mutate;
+}
 function saved() {
   const row = d1.sqlite.prepare("SELECT bonus_calculation_json FROM hr_offboardings WHERE employment_id=?").get(employmentId) as { bonus_calculation_json: string };
   return JSON.parse(row.bonus_calculation_json) as HrOffboardingBonusSnapshot;
@@ -87,7 +97,7 @@ beforeEach(async () => {
   await db().insert(hrShiftTemplates).values({ id: "shift", code: "test", name: "測試班", createdBy: "admin" });
   await db().insert(hrShiftVersions).values({ id: "shift-version", shiftTemplateId: "shift", versionNumber: 1, startSecond: 32400, endSecond: 64800, createdBy: "admin" });
 });
-afterEach(() => { d1.sqlite.close(); vi.useRealTimers(); });
+afterEach(() => { vi.restoreAllMocks(); d1.sqlite.close(); vi.useRealTimers(); });
 
 describe("離職獎金試算、稽核與同來源防重發", () => {
   it("前月績效沿用每櫃保底、比例與全體權重，出金以元轉分且最後四捨五入", async () => {
@@ -142,6 +152,44 @@ describe("離職獎金試算、稽核與同來源防重發", () => {
     const run = await calculate();
     d1.sqlite.prepare("UPDATE hr_offboardings SET bonus_calculation_json=? WHERE employment_id=?").run(original, employmentId);
     expect((await approve(run.runId)).status).toBe(409);
+  });
+
+  it.each([
+    { departure: true, kind: "employee" }, { departure: true, kind: "run" },
+    { departure: false, kind: "employee" }, { departure: false, kind: "run" },
+  ])("readiness 通過後的出金變更仍拒絕核定（離職 $departure／$kind）", async ({ departure, kind }) => {
+    await policy(); completeMarch();
+    if (departure) await offboard(await estimate());
+    const run = await calculate("2026-04");
+    expect(run.employees[0]!.lines.find((line) => line.lineKey === (departure ? "offboarding_bonus" : "bonus_1"))?.amountMinor).toBe(300_000);
+    const changed = afterReadiness(() => payout("2026-03-01", 40_000));
+    const response = kind === "employee" ? await approve(run.runId) : await request(`/hr/payroll/runs/${run.runId}/close`, "POST", {});
+    expect(changed).toHaveBeenCalledOnce();
+    expect(response.status, await response.clone().text()).toBe(409);
+    expect((await estimate()).calculatedMinor).toBe(400_000);
+    expect(d1.sqlite.prepare("SELECT count(*) n FROM hr_payroll_closed_employees").get()).toEqual({ n: 0 });
+    expect(d1.sqlite.prepare("SELECT count(*) n FROM hr_annual_leave_ledger WHERE entry_kind='settlement'").get()).toEqual({ n: 0 });
+  });
+
+  it.each(["preparing", "persisting"])("離職薪資 %s 期間來源變更，不保存過期金額或半成品", async (phaseToChange) => {
+    await policy(); completeMarch(); await offboard(await estimate());
+    let changed = false;
+    await expect(calculateHrPayroll(db(), { periodKey: "2026-04", employeeUserIds: ["employee"], workerIds: [], payDate: "2026-04-15", requestId: `bonus-race-${phaseToChange}` }, { id: "admin", email: "admin@example.test" }, {
+      onProgress: ({ phase }) => { if (!changed && phase === phaseToChange) { changed = true; payout("2026-03-01", 40_000); } },
+    })).rejects.toMatchObject({ status: 409 });
+    expect(changed).toBe(true);
+    expect(d1.sqlite.prepare("SELECT count(*) n FROM hr_payroll_runs").get()).toEqual({ n: 0 });
+    expect(d1.sqlite.prepare("SELECT count(*) n FROM hr_payslips").get()).toEqual({ n: 0 });
+    expect(d1.sqlite.prepare("SELECT status FROM users WHERE id='employee'").get()).toEqual({ status: "disabled" });
+  });
+
+  it.each(["employee", "run"])("readiness 後的無關當月出金仍不阻擋前月離職獎金核定（%s）", async (kind) => {
+    await policy(); completeMarch(); const value = await estimate(); await offboard(value); const run = await calculate();
+    const changed = afterReadiness(() => payout("2026-04-16", 99_999));
+    const response = kind === "employee" ? await approve(run.runId) : await request(`/hr/payroll/runs/${run.runId}/close`, "POST", {});
+    expect(changed).toHaveBeenCalledOnce(); expect(response.status, await response.clone().text()).toBe(200);
+    expect((await estimate()).sourceHash).toBe(value.sourceHash);
+    expect(d1.sqlite.prepare("SELECT count(*) n FROM hr_payroll_closed_employees").get()).toEqual({ n: 1 });
   });
 
   it("僅採前月團體績效時，不把無關當月出金當成最後薪資來源變更", async () => {

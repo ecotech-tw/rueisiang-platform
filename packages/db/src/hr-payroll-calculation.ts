@@ -962,7 +962,12 @@ async function getPayrollSourceSnapshot(db: Database, input: PayrollSourceSnapsh
     days: [...days].map(([workDate, value]) => ({ workDate, ...value })).sort((left, right) => left.workDate.localeCompare(right.workDate)),
   })).sort((left, right) => left.id.localeCompare(right.id));
   const offboardings = await db.select(offboardingSourceFields).from(hrOffboardings).where(inJsonArray(hrOffboardings.employmentId, employmentIds));
-  const automaticEmployeeIds = input.employmentIds.filter((id) => !offboardings.some((departure) => departure.employmentId === id && departure.lastDay >= input.period.start && departure.lastDay < input.period.end && departure.bonusCalculationJson));
+  const bonusDepartures = offboardings.filter((departure) => departure.lastDay >= input.period.start && departure.lastDay < input.period.end && departure.bonusCalculationJson);
+  // 案件保存的是核定時來源；每次擷取快照仍須核對即時來源，不能只信入口已通過的 readiness。
+  for (const departure of bonusDepartures) {
+    if (await hrOffboardingBonusNeedsReview(db, departure.employmentId, departure.lastDay, departure.bonusCalculationJson)) throw new HrError(409, "離職獎金來源已變更，請重新覆核後再試算或確定發放。 ");
+  }
+  const automaticEmployeeIds = input.employmentIds.filter((id) => !bonusDepartures.some((departure) => departure.employmentId === id));
   const bonusClaims = await listPayrollBonusClaims(db, input.period.periodKey, automaticEmployeeIds);
   return stableJson({
     ...(bonusClaims.length ? { bonusClaims } : {}),
