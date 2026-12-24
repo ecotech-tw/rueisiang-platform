@@ -1,0 +1,1 @@
+ALTER TABLE `hr_offboardings` ADD `bonus_calculation_json` text;

@@ -9,6 +9,7 @@ afterEach(() => d1?.sqlite.close());
 it("離職 schema 與守衛以 D1 每支單一交易套用，不改既有人事資料，且阻止已付款結果被撤回", async () => {
   d1 = createTargetOnlyD1();
   const sqlite = d1.sqlite;
+  sqlite.exec("DROP TRIGGER IF EXISTS hr_payroll_bonus_source_insert_guard; DROP TRIGGER IF EXISTS hr_payroll_bonus_source_update_guard; DROP VIEW IF EXISTS hr_payroll_bonus_sources");
   const triggers = sqlite.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'hr_offboarding_%'").all() as { name: string }[];
   for (const trigger of triggers) sqlite.exec(`DROP TRIGGER "${trigger.name}"`);
   sqlite.exec("DROP TABLE hr_offboardings");
@@ -16,7 +17,7 @@ it("離職 schema 與守衛以 D1 每支單一交易套用，不改既有人事�
   sqlite.exec("INSERT INTO hr_employments (id, employee_user_id, employee_number, legal_name) VALUES ('employment', 'employee', 'E001', '保留同仁')");
   sqlite.exec("INSERT INTO hr_employment_service_periods (employment_id, service_start_on) VALUES ('employment', '2026-01-01')");
   sqlite.exec("INSERT INTO hr_compensation_versions (id, employment_id, version_number, valid_from, pay_basis, base_amount_minor, created_by) VALUES ('salary', 'employment', 1, '2026-01-01', 'monthly', 3600000, 'admin')");
-  for (const file of ["0267_natural_slayback.sql", "0268_offboarding_guards.sql", "0269_lying_maestro.sql"]) {
+  for (const file of ["0267_natural_slayback.sql", "0268_offboarding_guards.sql", "0269_lying_maestro.sql", "0270_futuristic_lucky_pierre.sql", "0271_offboarding_bonus_source_guard.sql"]) {
     const sql = readFileSync(new URL(`../../../packages/db/migrations/${file}`, import.meta.url), "utf8");
     sqlite.exec("BEGIN");
     try { sqlite.exec(sql); sqlite.exec("COMMIT"); } catch (error) { sqlite.exec("ROLLBACK"); throw error; }

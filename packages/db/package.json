@@ -11,6 +11,7 @@
     "./accounting-expense-fields": "./src/accounting-expense-fields.ts",
     "./hr-profile-fields": "./src/hr-profile-fields.ts",
     "./hr-severance-fields": "./src/hr-severance-fields.ts",
+    "./hr-offboarding-bonus-fields": "./src/hr-offboarding-bonus-fields.ts",
     "./report-platforms": "./src/report-platforms.ts",
     "./store-locator-coordinates": "./src/store-locator-coordinates.ts",
     "./store-locator-publication-fields": "./src/store-locator-publication-fields.ts",
